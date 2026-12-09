@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#161b22" />
+      <stop offset="100%" stop-color="#0d1117" />
+    </linearGradient>
+    <linearGradient id="shieldGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#388bfd" />
+      <stop offset="100%" stop-color="#1f6feb" />
+    </linearGradient>
+    <linearGradient id="innerShield" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#132238" />
+      <stop offset="100%" stop-color="#0d1624" />
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#56d364" />
+      <stop offset="100%" stop-color="#2ea043" />
+    </linearGradient>
+  </defs>
+
+  <!-- App Tile Base -->
+  <rect x="24" y="24" width="464" height="464" rx="96" fill="url(#bgGrad)" stroke="#30363d" stroke-width="14" />
+
+  <!-- Outer Shield -->
+  <path d="M256 76 L412 134 V252 C412 348 344 416 256 446 C168 416 100 348 100 252 V134 Z"
+        fill="url(#shieldGrad)" />
+
+  <!-- Inner Shield Cutout -->
+  <path d="M256 104 L386 152 V250 C386 330 328 388 256 416 C184 388 126 330 126 250 V152 Z"
+        fill="url(#innerShield)" stroke="#58a6ff" stroke-width="8" stroke-linejoin="round" />
+
+  <!-- Vault Ring -->
+  <circle cx="256" cy="248" r="88" fill="none" stroke="#1f6feb" stroke-width="10" stroke-opacity="0.55" />
+
+  <!-- Stylized Gamepad Silhouette inside Vault -->
+  <path d="M188 228 C172 228 160 242 156 266 L151 292 C148 308 160 320 174 316 C186 312 195 298 206 286 H306 C317 298 326 312 338 316 C352 320 364 308 361 292 L356 266 C352 242 340 228 324 228 Z"
+        fill="#e6edf3" />
+
+  <!-- D-Pad on Controller Left -->
+  <rect x="184" y="251" width="32" height="12" rx="4" fill="#0d1624" />
+  <rect x="194" y="241" width="12" height="32" rx="4" fill="#0d1624" />
+
+  <!-- Action Buttons on Controller Right -->
+  <circle cx="310" cy="246" r="8" fill="#1f6feb" />
+  <circle cx="326" cy="260" r="8" fill="#58a6ff" />
+  <circle cx="294" cy="260" r="8" fill="#3fb950" />
+  <circle cx="310" cy="274" r="8" fill="#d29922" />
+
+  <!-- Emerald Verified Scout Badge -->
+  <circle cx="366" cy="364" r="64" fill="#0d1117" />
+  <circle cx="366" cy="364" r="54" fill="url(#emeraldGrad)" />
+  <path d="M339 364 L358 383 L395 344" fill="none" stroke="#ffffff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

@@ -1,0 +1,770 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GameVault Scout v2.1.0 — Universal Game Scraper, Quarantine Downloader &amp; Security Auditor</title>
+  <meta name="description" content="Self-contained 64-bit Windows 11 desktop app for site-agnostic game link scouting, resumable quarantine downloads, and 4-layer security &amp; structure auditing across 13 console and PC profiles." />
+  <meta property="og:title" content="GameVault Scout v2.1.0 for Windows x64" />
+  <meta property="og:description" content="Universal Game Scraper, Quarantine Downloader &amp; Multi-Layer Security Auditor. Native 64-bit Windows 11 app, under 19 MB." />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="./assets/icon_256.png" />
+  <link rel="icon" type="image/svg+xml" href="./assets/GameVaultScout.svg" />
+  <link rel="alternate icon" type="image/png" href="./assets/icon_256.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Sticky Top Navigation -->
+  <header class="navbar">
+    <div class="container navbar-inner">
+      <a class="brand" href="#top">
+        <img src="./assets/GameVaultScout.svg" alt="GameVault Scout logo" />
+        <span>GameVault Scout</span>
+        <span class="brand-tag">v2.1.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#security">Security Layers</a>
+        <a href="#profiles">13 Profiles</a>
+        <a href="#changelog">Changelog</a>
+        <a href="#download">Download</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button class="btn btn-icon" id="themeToggleBtn" type="button" title="Toggle Obsidian Dark / Daylight Light theme" aria-label="Toggle color theme">
+          <svg id="themeIconSun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg id="themeIconMoon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <a class="btn btn-secondary btn-sm" href="https://github.com/ikolander951/GameVaultScout" target="_blank" rel="noopener">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.76 2.68 1.25 3.33.96.1-.74.4-1.25.72-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.18-3.1-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11.02 11.02 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.62 1.59.23 2.76.11 3.05.74.81 1.18 1.84 1.18 3.1 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.07.78 2.15 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+          GitHub
+        </a>
+        <a class="btn btn-primary btn-sm" href="https://github.com/ikolander951/GameVaultScout/releases/download/v2.1.0/GameVaultScout-2.1.0-Setup.exe">
+          Download
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-badge">
+          <span class="dot"></span>
+          <span>Release v2.1.0 &bull; Windows 10 / 11 (x64) &bull; Self-Contained Native App</span>
+        </div>
+
+        <h1>
+          Scout, Quarantine, and Audit<br />
+          Your <span class="accent-text">Game Vault</span>.
+        </h1>
+
+        <p class="hero-sub">
+          A native 64-bit Windows 11 desktop application combining a site-agnostic link scraper,
+          resumable quarantine downloader, and 4-layer security &amp; structure auditor across 13 console and PC profiles — zero Python install required.
+        </p>
+
+        <div class="hero-cta">
+          <a class="btn btn-success btn-lg" href="https://github.com/ikolander951/GameVaultScout/releases/download/v2.1.0/GameVaultScout-2.1.0-Setup.exe">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            Download Windows Setup (v2.1.0)
+          </a>
+          <a class="btn btn-secondary btn-lg" href="https://github.com/ikolander951/GameVaultScout/releases/tag/v2.1.0" target="_blank" rel="noopener">
+            View Release Notes
+          </a>
+        </div>
+
+        <div class="hero-meta">
+          <span><code>GameVaultScout-2.1.0-Setup.exe</code> &bull; 17.9 MB</span>
+          <span>Windows 10 / 11 x64</span>
+          <button class="checksum-pill mono" type="button" id="copyShaHero" title="Copy SHA-256 checksum">
+            SHA-256: 95abf039&hellip;22f34b4
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          </button>
+        </div>
+
+        <!-- Interactive Windows 11 App Window Preview -->
+        <div class="window-shell" aria-label="Interactive GameVault Scout UI preview">
+          <div class="window-titlebar">
+            <div class="window-title-left">
+              <img src="./assets/GameVaultScout.svg" alt="" />
+              <span>GameVault Scout v2.1.0</span>
+            </div>
+            <div class="window-controls" aria-hidden="true">
+              <span>&#8212;</span>
+              <span>&#9633;</span>
+              <span>&#10005;</span>
+            </div>
+          </div>
+
+          <div class="window-body">
+            <!-- Left Navigation Rail -->
+            <aside class="nav-rail" role="tablist" aria-label="App views">
+              <div class="rail-section-label">Workspace</div>
+              <button class="rail-btn active" role="tab" aria-selected="true" data-tab="scout" type="button">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+                Scout &amp; Download
+                <span class="rail-kbd mono">^1</span>
+              </button>
+              <button class="rail-btn" role="tab" aria-selected="false" data-tab="auditor" type="button">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+                Security Auditor
+                <span class="rail-kbd mono">^2</span>
+              </button>
+              <button class="rail-btn" role="tab" aria-selected="false" data-tab="vault" type="button">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+                Vault &amp; Quarantine
+                <span class="rail-kbd mono">^3</span>
+              </button>
+              <button class="rail-btn" role="tab" aria-selected="false" data-tab="settings" type="button">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                Settings
+                <span class="rail-kbd mono">^4</span>
+              </button>
+
+              <div class="rail-footer">
+                <div><strong>Runtime Status</strong></div>
+                <div class="rail-status-row">
+                  <span>Defender CLI</span>
+                  <span class="pill pill-success">Ready</span>
+                </div>
+                <div class="rail-status-row">
+                  <span>TLS Engine</span>
+                  <span class="pill pill-accent">curl_cffi</span>
+                </div>
+              </div>
+            </aside>
+
+            <!-- Stage Panels -->
+            <div class="window-stage">
+              <!-- Tab 1: Scout & Download -->
+              <div class="stage-panel active" id="panel-scout">
+                <div class="stage-header">
+                  <div>
+                    <h3 class="stage-title">Scout &amp; Quarantine Download</h3>
+                    <p class="stage-subtitle">Site-agnostic link discovery with Cloudflare TLS impersonation and resumable staging.</p>
+                  </div>
+                  <span class="pill pill-accent">Auto-Detected: Switch / PS2</span>
+                </div>
+
+                <div class="mock-urlbar">
+                  <span class="pill pill-accent">HTTPS</span>
+                  <code>https://archive.example.org/collection/handheld-preservation/</code>
+                  <span class="pill pill-success">12 Links Found</span>
+                </div>
+
+                <div class="chip-row" id="scoutChips">
+                  <button class="chip active" data-filter="all" type="button">All (3)</button>
+                  <button class="chip" data-filter="switch" type="button">Nintendo Switch</button>
+                  <button class="chip" data-filter="ps2" type="button">PlayStation 2</button>
+                  <button class="chip" data-filter="gc" type="button">GameCube / Wii</button>
+                </div>
+
+                <table class="mock-table">
+                  <thead>
+                    <tr>
+                      <th>Discovered File</th>
+                      <th>Profile</th>
+                      <th>Format</th>
+                      <th>Stage Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="scoutTableBody">
+                    <tr data-cat="switch">
+                      <td class="mono">Homebrew_Demo_v1.2.nsp</td>
+                      <td>Nintendo Switch</td>
+                      <td><code>.nsp</code></td>
+                      <td><span class="pill pill-success">Quarantined</span></td>
+                    </tr>
+                    <tr data-cat="ps2">
+                      <td class="mono">Classic_Racer_USA.chd</td>
+                      <td>PlayStation 2</td>
+                      <td><code>.chd</code></td>
+                      <td><span class="pill pill-accent">Downloading 74%</span></td>
+                    </tr>
+                    <tr data-cat="gc">
+                      <td class="mono">Retro_Arena_Rev1.rvz</td>
+                      <td>GameCube / Wii</td>
+                      <td><code>.rvz</code></td>
+                      <td><span class="pill pill-warning">Queued</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+
+                <div class="telemetry-bar">
+                  <div class="telemetry-top">
+                    <span><strong>Classic_Racer_USA.chd</strong> &rarr; Quarantine Staging</span>
+                    <span class="mono">42.6 MB/s &bull; ETA 00:18 &bull; Resumable</span>
+                  </div>
+                  <div class="progress-track">
+                    <div class="progress-fill"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 2: Security Auditor -->
+              <div class="stage-panel" id="panel-auditor">
+                <div class="stage-header">
+                  <div>
+                    <h3 class="stage-title">4-Layer Security &amp; Structure Auditor</h3>
+                    <p class="stage-subtitle">Drop any file or folder anywhere on the window, or right-click in Windows Explorer.</p>
+                  </div>
+                  <span class="pill pill-success">VERDICT: CLEAN (0 Findings)</span>
+                </div>
+
+                <div class="audit-grid">
+                  <div class="audit-layer-box">
+                    <h4>Layer 1 &mdash; Windows Defender CLI <span class="pill pill-success">PASS</span></h4>
+                    <p>Scanned via native <code>MpCmdRun.exe -Scan -ScanType 3</code> with zero threats reported.</p>
+                  </div>
+                  <div class="audit-layer-box">
+                    <h4>Layer 2 &mdash; Heuristics &amp; Traps <span class="pill pill-success">PASS</span></h4>
+                    <p>No double-extension decoys (<code>.nsp.exe</code>), script droppers, LNK payloads, or hidden executables.</p>
+                  </div>
+                  <div class="audit-layer-box">
+                    <h4>Layer 3 &mdash; Magic-Byte Spoof Check <span class="pill pill-success">PASS</span></h4>
+                    <p>Verified authentic <code>PFS0</code> / <code>MComprHD</code> / <code>RVZ</code> binary headers; no spoofed PE (<code>MZ</code>) headers.</p>
+                  </div>
+                  <div class="audit-layer-box">
+                    <h4>Layer 4 &mdash; Profile &amp; VirusTotal <span class="pill pill-accent">MATCHED</span></h4>
+                    <p>Validated against 13 console/PC structure profiles with optional SHA-256 VirusTotal hash check.</p>
+                  </div>
+                </div>
+
+                <div class="telemetry-bar">
+                  <div class="telemetry-top">
+                    <span>Audit reports ready for export</span>
+                    <span class="mono">HTML Report &bull; JSON Telemetry &bull; Copy Summary</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 3: Vault & Quarantine -->
+              <div class="stage-panel" id="panel-vault">
+                <div class="stage-header">
+                  <div>
+                    <h3 class="stage-title">Vault &amp; Quarantine Browser</h3>
+                    <p class="stage-subtitle">Isolate newly downloaded packages until every security layer clears them for your library.</p>
+                  </div>
+                  <span class="pill pill-accent">Explorer Integration Active</span>
+                </div>
+
+                <div class="stat-row">
+                  <div class="stat-card">
+                    <div class="stat-label">Quarantine Staging</div>
+                    <div class="stat-value">3</div>
+                  </div>
+                  <div class="stat-card">
+                    <div class="stat-label">Verified Vault Titles</div>
+                    <div class="stat-value" style="color:var(--success)">48</div>
+                  </div>
+                  <div class="stat-card">
+                    <div class="stat-label">Blocked Spoofs</div>
+                    <div class="stat-value" style="color:var(--danger)">2</div>
+                  </div>
+                </div>
+
+                <table class="mock-table">
+                  <thead>
+                    <tr>
+                      <th>Package</th>
+                      <th>Zone</th>
+                      <th>Last Audit</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td class="mono">PS3_Homebrew_Disc/</td>
+                      <td><span class="pill pill-success">Verified Vault</span></td>
+                      <td>JB Folder Structure Valid</td>
+                    </tr>
+                    <tr>
+                      <td class="mono">WiiU_Loadiine_Build/</td>
+                      <td><span class="pill pill-success">Verified Vault</span></td>
+                      <td>code/*.rpx + meta.xml Valid</td>
+                    </tr>
+                    <tr>
+                      <td class="mono">suspicious_patch.nsp.exe</td>
+                      <td><span class="pill pill-danger">Quarantined</span></td>
+                      <td>Double Extension + PE Header Blocked</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <!-- Tab 4: Settings -->
+              <div class="stage-panel" id="panel-settings">
+                <div class="stage-header">
+                  <div>
+                    <h3 class="stage-title">Appearance &amp; Desktop Preferences</h3>
+                    <p class="stage-subtitle">Try switching the theme below &mdash; it updates this landing page in real time.</p>
+                  </div>
+                  <span class="pill pill-accent">DWM Chrome Sync</span>
+                </div>
+
+                <div class="theme-picker-grid">
+                  <button class="theme-card" data-theme-choice="system" type="button">
+                    <strong>System Auto</strong>
+                    <span>Follows OS light/dark via darkdetect</span>
+                  </button>
+                  <button class="theme-card active" data-theme-choice="dark" type="button">
+                    <strong>Obsidian Dark</strong>
+                    <span>Deep slate surface with blue &amp; emerald accents</span>
+                  </button>
+                  <button class="theme-card" data-theme-choice="light" type="button">
+                    <strong>Daylight Light</strong>
+                    <span>Crisp high-contrast daylight workspace</span>
+                  </button>
+                </div>
+
+                <div class="telemetry-bar">
+                  <div class="telemetry-top">
+                    <span>Per-user config: <code>%APPDATA%\GameVaultScout\config.json</code></span>
+                    <span>Logs: <code>%LOCALAPPDATA%\GameVaultScout\logs\</code></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features Section -->
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Built for Windows 11</span>
+          <h2>Everything needed to download &amp; verify safely</h2>
+          <p>Designed as a fast, self-contained native desktop utility with zero dependency headaches.</p>
+        </div>
+
+        <div class="grid-3">
+          <article class="feature-card">
+            <div class="feature-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+            </div>
+            <h3>Site-Agnostic Scraper</h3>
+            <p>Extracts game download links from arbitrary pages using <code>curl_cffi</code> TLS impersonation, clipboard paste, recent URL history, and smart filter chips.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon emerald">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            </div>
+            <h3>Resumable Quarantine Downloader</h3>
+            <p>Downloads stage directly into an isolated Quarantine folder with HTTP range resume, live MB/s throughput, ETA telemetry, and non-blocking toast alerts.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon amber">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/></svg>
+            </div>
+            <h3>Native Windows 11 UX</h3>
+            <p>Left <code>NavRail</code>, pure <code>QPainterPath</code> HiDPI vector icons, Win32 DWM titlebar &amp; rounded corner chrome, and System Auto / Obsidian Dark / Daylight Light themes.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            </div>
+            <h3>Drag-and-Drop &amp; Explorer Menu</h3>
+            <p>Drop any file or folder anywhere on the window, invoke <code>--audit &lt;path&gt;</code>, or right-click folders in Windows Explorer with <em>Audit with GameVault Scout</em>.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon emerald">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            </div>
+            <h3>HTML &amp; JSON Audit Reports</h3>
+            <p>Filter findings by severity, inspect each verification layer visually, copy summaries to clipboard, or export structured HTML and JSON audit reports.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon rose">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+            </div>
+            <h3>Zero-Setup Standalone Binary</h3>
+            <p>Ships as a single <code>&lt; 19 MB</code> 64-bit Windows installer bundling embedded Python 3.12 + PySide6, local code-signing certificate trust, and clean uninstaller.</p>
+          </article>
+        </div>
+
+        <div class="shortcuts-bar">
+          <strong>Global Keyboard Shortcuts</strong>
+          <div class="shortcuts-list">
+            <span class="shortcut-item"><kbd>Ctrl+1..4</kbd> Switch views</span>
+            <span class="shortcut-item"><kbd>Ctrl+L</kbd> Focus URL bar</span>
+            <span class="shortcut-item"><kbd>Ctrl+F</kbd> Filter results</span>
+            <span class="shortcut-item"><kbd>Ctrl+E</kbd> Export report</span>
+            <span class="shortcut-item"><kbd>F5</kbd> Refresh / Rescan</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4-Layer Security Section -->
+    <section class="section" id="security">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Defense in Depth</span>
+          <h2>Four independent layers before anything enters your vault</h2>
+          <p>Every staged archive, ROM, disc image, or folder passes through four automated checks.</p>
+        </div>
+
+        <div class="grid-4">
+          <article class="feature-card">
+            <div class="layer-num">Layer 01</div>
+            <h3>Windows Defender CLI</h3>
+            <p>Invokes Windows Security directly via <code>MpCmdRun.exe</code> on quarantined files and folders without leaving the app.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="layer-num">Layer 02</div>
+            <h3>Heuristics &amp; Traps</h3>
+            <p>Flags double extensions (e.g. <code>.nsp.exe</code>), unexpected Windows executables inside console packages, script droppers, and shortcut lures.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="layer-num">Layer 03</div>
+            <h3>Magic-Byte Inspection</h3>
+            <p>Reads binary file signatures (<code>PFS0</code>, <code>HEAD</code>, <code>\x7fPKG</code>, <code>WUX0</code>, <code>MComprHD</code>, <code>RVZ</code>, <code>NCSD</code>) to catch renamed PE (<code>MZ</code>) spoofs.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="layer-num">Layer 04</div>
+            <h3>Structure &amp; VirusTotal</h3>
+            <p>Verifies exact folder layouts (PS3 JB, Wii U Loadiine/WUP), realistic minimum file sizes, and optional SHA-256 VirusTotal reputation checks.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 13 Profiles Section -->
+    <section class="section" id="profiles">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">System Profiles</span>
+          <h2>13 console &amp; PC structure profiles built in</h2>
+          <p>Each profile validates allowed extensions, minimum realistic sizes, magic headers, and expected directory layouts.</p>
+        </div>
+
+        <div class="profiles-grid">
+          <div class="profile-card">
+            <div class="profile-head"><strong>Nintendo Switch</strong><span class="pill pill-accent">Magic Check</span></div>
+            <div class="profile-exts"><span class="ext-tag">.nsp</span><span class="ext-tag">.xci</span><span class="ext-tag">.nsz</span><span class="ext-tag">.xcz</span></div>
+            <p class="profile-note">Validates <code>PFS0</code> &amp; <code>HEAD</code> headers; blocks Windows binaries.</p>
+          </div>
+
+          <div class="profile-card">
+            <div class="profile-head"><strong>PlayStation 3</strong><span class="pill pill-success">Folder Layout</span></div>
+            <div class="profile-exts"><span class="ext-tag">.iso</span><span class="ext-tag">.pkg</span><span class="ext-tag">.rap</span><span class="ext-tag">.edat</span><span class="ext-tag">.ird</span></div>
+            <p class="profile-note">Supports JB disc folders (<code>PARAM.SFO</code> + <code>EBOOT.BIN</code>).</p>
+          </div>
+
+          <div class="profile-card">
+            <div class="profile-head"><strong>Nintendo Wii U</strong><span class="pill pill-success">Folder Layout</span></div>
+            <div class="profile-exts"><span class="ext-tag">.wua</span><span class="ext-tag">.wux</span><span class="ext-tag">.wud</span><span class="ext-tag">.rpx</span><span class="ext-tag">.app</span></div>
+            <p class="profile-note">Validates <code>WUX0</code> / <code>ZArchive</code>, Loadiine, and WUP folders.</p>
+          </div>
+
+          <div class="profile-card">
+            <div class="profile-head"><strong>Nintendo 3DS</strong><span class="pill pill-accent">Magic Check</span></div>
+            <div class="profile-exts"><span class="ext-tag">.3ds</span><span class="ext-tag">.cia</span><span class="ext-tag">.cci</span><span class="ext-tag">.cxi</span><span class="ext-tag">.3dsx</span></div>
+            <p class="profile-note">Verifies <code>NCSD</code> and <code>NCCH</code> cartridge headers.</p>
+          </div>
+
+          <div class="profile-card">
+            <div class="profile-head"><strong>PlayStation 2</strong><span class="pill pill-accent">Magic Check</span></div>
+            <div class="profile-exts"><span class="ext-tag">.iso</span><span class="ext-tag">.chd</span><span class="ext-tag">.bin</span><span class="ext-tag">.cue</span><span class="ext-tag">.cso</span></div>
+            <p class="profile-note">Verifies <code>MComprHD</code> and ISO9660 <code>CD001</code> sectors.</p>
+          </div>
+
+          <div class="profile-card">
+            <div class="profile-head"><strong>PlayStation 1</strong><span class="pill pill-accent">Magic Check</span></div>
+            <div class="profile-exts"><span class="ext-tag">.chd</span><span class="ext-tag">.pbp</span><span class="ext-tag">.bin</span><span class="ext-tag">.cue</span><span class="ext-tag">.m3u</span></div>
+            <p class="profile-note">Supports multi-disc <code>.m3u</code> playlists and <code>PBP</code> images.</p>
+          </div>
+
+          <div class="profile-card">
+            <div class="profile-head"><strong>PlayStation Portable</strong><span class="pill pill-accent">Magic Check</span></div>
+            <div class="profile-exts"><span class="ext-tag">.iso</span><span class="ext-tag">.cso</span><span class="ext-tag">.chd</span><span class="ext-tag">.pbp</span></div>
+            <p class="profile-note">Checks <code>CISO</code>, <code>MComprHD</code>, and <code>PBP</code> headers.</p>
+          </div>
+
+          <div class="profile-card">
+            <div class="profile-head"><strong>GameCube / Wii</strong><span class="pill pill-accent">Magic Check</span></div>
+            <div class="profile-exts"><span class="ext-tag">.rvz</span><span class="ext-tag">.iso</span><span class="ext-tag">.wbfs</span><span class="ext-tag">.gcz</span><span class="ext-tag">.wia</span></div>
+            <p class="profile-note">Verifies Dolphin <code>RVZ</code> and <code>WBFS</code> magic signatures.</p>
+          </div>
+
+          <div class="profile-card">
+            <div class="profile-head"><strong>Nintendo DS</strong></div>
+            <div class="profile-exts"><span class="ext-tag">.nds</span><span class="ext-tag">.dsi</span><span class="ext-tag">.ids</span></div>
+            <p class="profile-note">Validates single ROM payloads with zero Windows binaries.</p>
+          </div>
+
+          <div class="profile-card">
+            <div class="profile-head"><strong>Nintendo 64</strong><span class="pill pill-accent">Magic Check</span></div>
+            <div class="profile-exts"><span class="ext-tag">.z64</span><span class="ext-tag">.v64</span><span class="ext-tag">.n64</span></div>
+            <p class="profile-note">Checks big-endian, byte-swapped, and little-endian ROM headers.</p>
+          </div>
+
+          <div class="profile-card">
+            <div class="profile-head"><strong>Game Boy Advance</strong></div>
+            <div class="profile-exts"><span class="ext-tag">.gba</span></div>
+            <p class="profile-note">Validates clean cartridge dumps and rejects executable traps.</p>
+          </div>
+
+          <div class="profile-card">
+            <div class="profile-head"><strong>Retro Classics</strong></div>
+            <div class="profile-exts"><span class="ext-tag">.nes</span><span class="ext-tag">.sfc</span><span class="ext-tag">.smc</span><span class="ext-tag">.md</span><span class="ext-tag">.gb</span><span class="ext-tag">.gbc</span></div>
+            <p class="profile-note">Covers NES, SNES, Genesis/MD, GB/GBC, SMS, GG, and PCE.</p>
+          </div>
+
+          <div class="profile-card">
+            <div class="profile-head"><strong>PC Game (Windows)</strong><span class="pill pill-warning">Strict Heuristics</span></div>
+            <div class="profile-exts"><span class="ext-tag">.exe</span><span class="ext-tag">.dll</span><span class="ext-tag">.pak</span><span class="ext-tag">.pck</span><span class="ext-tag">.iso</span></div>
+            <p class="profile-note">Permits legitimate game binaries while flagging droppers &amp; decoys.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Changelog Timeline -->
+    <section class="section" id="changelog">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Release History</span>
+          <h2>Timeline Changelog</h2>
+          <p>Rapid evolution from PySide6 prototype to a polished native Windows 11 desktop suite.</p>
+        </div>
+
+        <div class="timeline">
+          <article class="timeline-entry">
+            <div class="timeline-head">
+              <span class="timeline-ver">v2.1.0</span>
+              <span class="pill pill-success">Latest</span>
+              <span class="timeline-date">2026-12-04</span>
+            </div>
+            <ul>
+              <li>Redesigned Windows 11 desktop UI &amp; UX with a left navigation rail (<code>NavRail</code>), pure <code>QPainterPath</code> HiDPI vector icons, <code>AppProxyStyle</code> crisp checkboxes/dropdowns, and rounded pill status badges.</li>
+              <li>Added System Auto / Obsidian Dark / Daylight Light theme engine powered by <code>darkdetect</code> and live Win32 DWM titlebar, border, and rounded-corner chrome styling.</li>
+              <li>Added new <strong>Vault &amp; Quarantine</strong> view showing live staging/library stats, quick audit actions, and Explorer integration.</li>
+              <li>Upgraded <strong>Scout &amp; Download</strong> with clipboard paste button, recent URLs history menu, segmented filter chips, sortable columns, right-click actions, and live speed/ETA telemetry bar.</li>
+              <li>Upgraded <strong>Security Auditor</strong> with drag-and-drop overlay, 4-layer visual security breakdown, severity filter chips, copy/export (HTML &amp; JSON) reports, and non-blocking toast notifications.</li>
+              <li>Added global keyboard shortcuts (<code>Ctrl+1..4</code>, <code>Ctrl+L</code>, <code>Ctrl+F</code>, <code>Ctrl+E</code>, <code>F5</code>) and persistent window geometry.</li>
+            </ul>
+          </article>
+
+          <article class="timeline-entry">
+            <div class="timeline-head">
+              <span class="timeline-ver">v2.0.0</span>
+              <span class="timeline-date">2026-12-04</span>
+            </div>
+            <ul>
+              <li>Packaged as a standalone 64-bit Windows desktop application (<code>GameVaultScout.exe</code>) with embedded Python 3.12 + PySide6 runtime &mdash; zero Python installation or batch files required.</li>
+              <li>Added native Windows launcher with embedded multi-resolution app icon, PerMonitorV2 DPI manifest, Windows 10/11 dark title bar, and taskbar AppUserModelID integration.</li>
+              <li>Added Windows Setup Installer with Start Menu, Desktop shortcut, Explorer folder context menu (<code>--audit</code>), and Add/Remove Programs uninstaller.</li>
+              <li>Added native Menu Bar, System Tray notifications, Drag-and-Drop auditing, Runtime &amp; Tools Status card, safe AppData config paths, and crash logging.</li>
+            </ul>
+          </article>
+
+          <article class="timeline-entry">
+            <div class="timeline-head">
+              <span class="timeline-ver">v1.1</span>
+              <span class="timeline-date">2026-12-04</span>
+            </div>
+            <ul>
+              <li>Fixed launcher to bypass the Windows Microsoft Store Python alias via automatic Python 3 detection and <code>winget</code> fallback.</li>
+              <li>Added timeline HTML changelog and streamlined release packaging.</li>
+            </ul>
+          </article>
+
+          <article class="timeline-entry">
+            <div class="timeline-head">
+              <span class="timeline-ver">v1.0</span>
+              <span class="timeline-date">2026-12-04</span>
+            </div>
+            <ul>
+              <li>Initial release of GameVault Scout with PySide6 dark UI, site-agnostic Cloudflare TLS scraper, resumable quarantine downloader, and multi-layer security auditor across 13 profiles.</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Download Section -->
+    <section class="section" id="download">
+      <div class="container">
+        <div class="download-card">
+          <div>
+            <span class="section-eyebrow">Ready to Install</span>
+            <h2>Get GameVault Scout v2.1.0</h2>
+            <p>
+              Installs cleanly to <code>C:\Program Files\GameVault Scout</code> with Start Menu &amp; optional Desktop shortcuts,
+              Explorer right-click auditing, automatic local code-signing trust registration, and full Add/Remove Programs uninstallation.
+            </p>
+            <div style="display:flex; flex-wrap:wrap; gap:12px;">
+              <a class="btn btn-success btn-lg" href="https://github.com/ikolander951/GameVaultScout/releases/download/v2.1.0/GameVaultScout-2.1.0-Setup.exe">
+                Download Setup Installer
+              </a>
+              <button class="btn btn-secondary btn-lg" type="button" id="copyShaBottom">
+                Copy SHA-256 Checksum
+              </button>
+            </div>
+          </div>
+
+          <div class="download-specs">
+            <div class="spec-row">
+              <span class="spec-key">Version</span>
+              <span class="spec-val">v2.1.0</span>
+            </div>
+            <div class="spec-row">
+              <span class="spec-key">Filename</span>
+              <span class="spec-val mono">GameVaultScout-2.1.0-Setup.exe</span>
+            </div>
+            <div class="spec-row">
+              <span class="spec-key">Size</span>
+              <span class="spec-val">18,817,592 bytes (17.9 MB)</span>
+            </div>
+            <div class="spec-row">
+              <span class="spec-key">Platform</span>
+              <span class="spec-val">Windows 10 / 11 (64-bit)</span>
+            </div>
+            <div class="spec-row">
+              <span class="spec-key">License</span>
+              <span class="spec-val">MIT License</span>
+            </div>
+            <div class="spec-row">
+              <span class="spec-key">SHA-256</span>
+              <span class="spec-val mono" style="font-size:11px;">95abf0393c605f3af9d8d0746369d3c6ce0cd8c10b6ee613966b332d022f34b4</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div>&copy; 2026 GameVault Scout &bull; Released under the MIT License</div>
+      <div class="footer-links">
+        <a href="https://github.com/ikolander951/GameVaultScout" target="_blank" rel="noopener">Repository</a>
+        <a href="https://github.com/ikolander951/GameVaultScout/releases/tag/v2.1.0" target="_blank" rel="noopener">v2.1.0 Release</a>
+        <a href="#top">Back to top</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      const SHA256 = "95abf0393c605f3af9d8d0746369d3c6ce0cd8c10b6ee613966b332d022f34b4";
+      const root = document.documentElement;
+      const sunIcon = document.getElementById("themeIconSun");
+      const moonIcon = document.getElementById("themeIconMoon");
+      const themeToggleBtn = document.getElementById("themeToggleBtn");
+      const themeCards = document.querySelectorAll("[data-theme-choice]");
+      const toastEl = document.getElementById("toast");
+      let toastTimer = null;
+
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
+      }
+
+      function resolveTheme(mode) {
+        if (mode === "light" || mode === "dark") return mode;
+        return window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      }
+
+      function applyTheme(mode, persist) {
+        const resolved = resolveTheme(mode);
+        root.setAttribute("data-theme", resolved);
+        sunIcon.style.display = resolved === "dark" ? "block" : "none";
+        moonIcon.style.display = resolved === "light" ? "block" : "none";
+        themeCards.forEach((card) => {
+          card.classList.toggle("active", card.getAttribute("data-theme-choice") === mode);
+        });
+        if (persist) {
+          try { localStorage.setItem("gvs-theme", mode); } catch (_) {}
+        }
+      }
+
+      const savedTheme = (() => {
+        try { return localStorage.getItem("gvs-theme") || "dark"; } catch (_) { return "dark"; }
+      })();
+      applyTheme(savedTheme, false);
+
+      themeToggleBtn.addEventListener("click", () => {
+        const current = root.getAttribute("data-theme");
+        const next = current === "dark" ? "light" : "dark";
+        applyTheme(next, true);
+        showToast(next === "dark" ? "Switched to Obsidian Dark" : "Switched to Daylight Light");
+      });
+
+      themeCards.forEach((card) => {
+        card.addEventListener("click", () => {
+          const choice = card.getAttribute("data-theme-choice");
+          applyTheme(choice, true);
+          const labels = { system: "System Auto", dark: "Obsidian Dark", light: "Daylight Light" };
+          showToast("Theme set to " + labels[choice]);
+        });
+      });
+
+      // Interactive App Window NavRail tabs
+      const railBtns = document.querySelectorAll(".rail-btn[data-tab]");
+      const stagePanels = document.querySelectorAll(".stage-panel");
+
+      function selectTab(tabName) {
+        railBtns.forEach((btn) => {
+          const active = btn.getAttribute("data-tab") === tabName;
+          btn.classList.toggle("active", active);
+          btn.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        stagePanels.forEach((panel) => {
+          panel.classList.toggle("active", panel.id === "panel-" + tabName);
+        });
+      }
+
+      railBtns.forEach((btn) => {
+        btn.addEventListener("click", () => selectTab(btn.getAttribute("data-tab")));
+      });
+
+      // Filter chips inside Scout & Download preview
+      const scoutChips = document.querySelectorAll("#scoutChips .chip");
+      const scoutRows = document.querySelectorAll("#scoutTableBody tr");
+      scoutChips.forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const filter = chip.getAttribute("data-filter");
+          scoutChips.forEach((c) => c.classList.toggle("active", c === chip));
+          scoutRows.forEach((row) => {
+            row.style.display = (filter === "all" || row.getAttribute("data-cat") === filter) ? "" : "none";
+          });
+        });
+      });
+
+      // Copy SHA-256 checksum buttons
+      function copyChecksum() {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(SHA256).then(() => {
+            showToast("Copied SHA-256 checksum to clipboard");
+          }).catch(() => {
+            showToast("SHA-256: " + SHA256.slice(0, 16) + "...");
+          });
+        } else {
+          showToast("SHA-256: " + SHA256.slice(0, 16) + "...");
+        }
+      }
+
+      document.getElementById("copyShaHero").addEventListener("click", copyChecksum);
+      document.getElementById("copyShaBottom").addEventListener("click", copyChecksum);
+    })();
+  </script>
+</body>
+</html>
