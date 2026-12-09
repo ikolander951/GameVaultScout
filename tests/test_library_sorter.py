@@ -381,6 +381,219 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
             with self.assertRaises(ls.AuditNotVerifiedError):
                 ls.build_sort_plan(stage, root / "roms", "n64", audit_passed=True, verified_fingerprints=fps)
 
+    def test_cue_bin_two_disc_set_m3u_lists_only_cues_and_moves_bins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roms = root / "roms"
+            tools = root / "tools"
+            stage = root / "stage"
+            stage.mkdir()
+
+            (stage / "Metal Gear Solid (USA) (Disc 1).cue").write_text(
+                'FILE "Metal Gear Solid (USA) (Disc 1).bin" BINARY\n  TRACK 01 MODE2/2352\n',
+                encoding="utf-8",
+            )
+            (stage / "Metal Gear Solid (USA) (Disc 1).bin").write_bytes(b"mgs-d1-bin")
+            (stage / "Metal Gear Solid (USA) (Disc 2).cue").write_text(
+                'FILE "Metal Gear Solid (USA) (Disc 2).bin" BINARY\n  TRACK 01 MODE2/2352\n',
+                encoding="utf-8",
+            )
+            (stage / "Metal Gear Solid (USA) (Disc 2).bin").write_bytes(b"mgs-d2-bin")
+
+            # Also verify a single-disc CUE+BIN stays flat with no .m3u
+            (stage / "Crash Bandicoot (USA) (Disc 1).cue").write_text(
+                'FILE "Crash Bandicoot (USA) (Disc 1).bin" BINARY\n', encoding="utf-8"
+            )
+            (stage / "Crash Bandicoot (USA) (Disc 1).bin").write_bytes(b"crash-bin")
+
+            plan = ls.build_sort_plan(stage, roms, "ps1", audit_passed=True)
+            res = ls.execute_sort_plan(plan, manifest_dir=tools, recycle_fn=lambda _p: None)
+            self.assertEqual(res.errors, [])
+            self.assertEqual(res.moved, 6)
+            self.assertEqual(res.m3u_created, 1)
+
+            mgs_dir = roms / "ps1" / "Metal Gear Solid (USA).m3u"
+            self.assertTrue(mgs_dir.is_dir())
+            # Both .cue and .bin files moved into <Title>.m3u/
+            self.assertTrue((mgs_dir / "Metal Gear Solid (USA) (Disc 1).cue").is_file())
+            self.assertTrue((mgs_dir / "Metal Gear Solid (USA) (Disc 1).bin").is_file())
+            self.assertTrue((mgs_dir / "Metal Gear Solid (USA) (Disc 2).cue").is_file())
+            self.assertTrue((mgs_dir / "Metal Gear Solid (USA) (Disc 2).bin").is_file())
+            # Playlist lists ONLY the 2 .cue files, NEVER the .bin files
+            m3u_lines = (mgs_dir / "Metal Gear Solid (USA).m3u").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                m3u_lines,
+                [
+                    "Metal Gear Solid (USA) (Disc 1).cue",
+                    "Metal Gear Solid (USA) (Disc 2).cue",
+                ],
+            )
+            # Single-disc CUE+BIN stayed flat in ps1/ with no .m3u
+            self.assertTrue((roms / "ps1" / "Crash Bandicoot (USA) (Disc 1).cue").is_file())
+            self.assertTrue((roms / "ps1" / "Crash Bandicoot (USA) (Disc 1).bin").is_file())
+            self.assertFalse((roms / "ps1" / "Crash Bandicoot (USA).m3u").exists())
+
+            # Descriptor priority also works for .gdi over tracks and .ccd over .img/.sub
+            self.assertEqual(
+                ls.select_m3u_launch_entries([
+                    "Shenmue (USA) (Disc 1).gdi",
+                    "Shenmue (USA) (Disc 1) (Track 01).bin",
+                    "Shenmue (USA) (Disc 1) (Track 02).raw",
+                    "Shenmue (USA) (Disc 2).gdi",
+                    "Shenmue (USA) (Disc 2) (Track 01).bin",
+                ]),
+                ["Shenmue (USA) (Disc 1).gdi", "Shenmue (USA) (Disc 2).gdi"],
+            )
+            self.assertEqual(
+                ls.select_m3u_launch_entries([
+                    "Policenauts (Japan) [T-En] (Disc 1).ccd",
+                    "Policenauts (Japan) [T-En] (Disc 1).img",
+                    "Policenauts (Japan) [T-En] (Disc 1).sub",
+                    "Policenauts (Japan) [T-En] (Disc 2).ccd",
+                    "Policenauts (Japan) [T-En] (Disc 2).img",
+                    "Policenauts (Japan) [T-En] (Disc 2).sub",
+                ]),
+                [
+                    "Policenauts (Japan) [T-En] (Disc 1).ccd",
+                    "Policenauts (Japan) [T-En] (Disc 2).ccd",
+                ],
+            )
+
+    def test_multitrack_cue_bin_disc_set_moves_all_tracks_and_lists_only_cues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roms = root / "roms"
+            tools = root / "tools"
+            stage = root / "stage"
+            stage.mkdir()
+
+            (stage / "Lunar (USA) (Disc 1).cue").write_text(
+                'FILE "Lunar (USA) (Disc 1) (Track 01).bin" BINARY\n'
+                'FILE "Lunar (USA) (Disc 1) (Track 02).bin" BINARY\n'
+                'FILE "Lunar (USA) (Disc 1) (Track 03).bin" BINARY\n',
+                encoding="utf-8",
+            )
+            (stage / "Lunar (USA) (Disc 1) (Track 01).bin").write_bytes(b"d1t1")
+            (stage / "Lunar (USA) (Disc 1) (Track 02).bin").write_bytes(b"d1t2")
+            (stage / "Lunar (USA) (Disc 1) (Track 03).bin").write_bytes(b"d1t3")
+            (stage / "Lunar (USA) (Disc 2).cue").write_text(
+                'FILE "Lunar (USA) (Disc 2) (Track 01).bin" BINARY\n'
+                'FILE "Lunar (USA) (Disc 2) (Track 02).bin" BINARY\n',
+                encoding="utf-8",
+            )
+            (stage / "Lunar (USA) (Disc 2) (Track 01).bin").write_bytes(b"d2t1")
+            (stage / "Lunar (USA) (Disc 2) (Track 02).bin").write_bytes(b"d2t2")
+
+            plan = ls.build_sort_plan(stage, roms, "ps1", audit_passed=True)
+            res = ls.execute_sort_plan(plan, manifest_dir=tools, recycle_fn=lambda _p: None)
+            self.assertEqual(res.errors, [])
+            self.assertEqual(res.moved, 7)
+            self.assertEqual(res.m3u_created, 1)
+
+            lunar_dir = roms / "ps1" / "Lunar (USA).m3u"
+            self.assertTrue(lunar_dir.is_dir())
+            # No loose track .bin files left in roms/ps1/
+            self.assertEqual(list((roms / "ps1").glob("*.bin")), [])
+            self.assertTrue((lunar_dir / "Lunar (USA) (Disc 1) (Track 01).bin").is_file())
+            self.assertTrue((lunar_dir / "Lunar (USA) (Disc 1) (Track 03).bin").is_file())
+            self.assertTrue((lunar_dir / "Lunar (USA) (Disc 2) (Track 02).bin").is_file())
+
+            m3u_lines = (lunar_dir / "Lunar (USA).m3u").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                m3u_lines,
+                [
+                    "Lunar (USA) (Disc 1).cue",
+                    "Lunar (USA) (Disc 2).cue",
+                ],
+            )
+
+            # Undo restores all 7 files and removes empty Lunar (USA).m3u/ dir
+            trash = root / "trash"
+            trash.mkdir()
+            undo_res = ls.undo_last_sort(manifest_dir=tools, recycle_fn=lambda p: p.replace(trash / p.name))
+            self.assertEqual(undo_res.errors, [])
+            self.assertEqual(undo_res.restored_moves, 7)
+            self.assertEqual(undo_res.recycled_m3u, 1)
+            self.assertFalse(lunar_dir.exists())
+
+    def test_ten_plus_disc_set_m3u_numeric_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roms = root / "roms"
+            tools = root / "tools"
+            stage = root / "stage"
+            stage.mkdir()
+
+            # Create 12 discs in shuffled order
+            for num in (10, 2, 12, 1, 11, 9, 3, 8, 4, 7, 5, 6):
+                (stage / f"Grand Saga (USA) (Disc {num}).chd").write_bytes(f"disc-{num}".encode("ascii"))
+
+            plan = ls.build_sort_plan(stage, roms, "ps1", audit_passed=True)
+            res = ls.execute_sort_plan(plan, manifest_dir=tools, recycle_fn=lambda _p: None)
+            self.assertEqual(res.errors, [])
+            self.assertEqual(res.moved, 12)
+            self.assertEqual(res.m3u_created, 1)
+
+            saga_dir = roms / "ps1" / "Grand Saga (USA).m3u"
+            m3u_lines = (saga_dir / "Grand Saga (USA).m3u").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                m3u_lines,
+                [f"Grand Saga (USA) (Disc {n}).chd" for n in range(1, 13)],
+            )
+
+    def test_cue_bin_hash_conflict_preserves_cue_references_as_unit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roms = root / "roms"
+            tools = root / "tools"
+
+            # Case 1: Multi-disc CUE+BIN conflict inside existing <Title>.m3u/ keeps entire incoming set intact
+            existing_dir = roms / "ps1" / "Riven (USA).m3u"
+            existing_dir.mkdir(parents=True)
+            (existing_dir / "Riven (USA) (Disc 1).cue").write_text('FILE "Riven (USA) (Disc 1).bin" BINARY\n', encoding="utf-8")
+            (existing_dir / "Riven (USA) (Disc 1).bin").write_bytes(b"ORIGINAL_DUMP_D1")
+
+            stage_multi = root / "stage_multi"
+            stage_multi.mkdir()
+            (stage_multi / "Riven (USA) (Disc 1).cue").write_text('FILE "Riven (USA) (Disc 1).bin" BINARY\n', encoding="utf-8")
+            (stage_multi / "Riven (USA) (Disc 1).bin").write_bytes(b"NEW_REV_DUMP_D1")
+            (stage_multi / "Riven (USA) (Disc 2).cue").write_text('FILE "Riven (USA) (Disc 2).bin" BINARY\n', encoding="utf-8")
+            (stage_multi / "Riven (USA) (Disc 2).bin").write_bytes(b"NEW_REV_DUMP_D2")
+
+            plan = ls.build_sort_plan(stage_multi, roms, "ps1", audit_passed=True)
+            res = ls.execute_sort_plan(plan, manifest_dir=tools, recycle_fn=lambda _p: None)
+            self.assertEqual(res.errors, [])
+            self.assertEqual(res.moved, 4)
+            self.assertEqual(res.m3u_created, 1)
+            # Original untouched
+            self.assertEqual((existing_dir / "Riven (USA) (Disc 1).bin").read_bytes(), b"ORIGINAL_DUMP_D1")
+            # Whole incoming set kept together in conflict folder with exact original filenames (no broken .cue!)
+            conflict_dir = roms / "ps1" / "Riven (USA) [conflict].m3u"
+            self.assertTrue(conflict_dir.is_dir())
+            self.assertTrue((conflict_dir / "Riven (USA) (Disc 1).cue").is_file())
+            self.assertTrue((conflict_dir / "Riven (USA) (Disc 1).bin").is_file())
+            self.assertEqual(
+                (conflict_dir / "Riven (USA) [conflict].m3u").read_text(encoding="utf-8").splitlines(),
+                ["Riven (USA) (Disc 1).cue", "Riven (USA) (Disc 2).cue"],
+            )
+
+            # Case 2: Flat single-disc CUE+BIN conflict refuses partial rename of .bin
+            (roms / "ps1" / "Tekken 3 (USA).bin").write_bytes(b"OLD_TEKKEN_BIN")
+            stage_flat = root / "stage_flat"
+            stage_flat.mkdir()
+            (stage_flat / "Tekken 3 (USA).cue").write_text('FILE "Tekken 3 (USA).bin" BINARY\n', encoding="utf-8")
+            (stage_flat / "Tekken 3 (USA).bin").write_bytes(b"NEW_TEKKEN_BIN")
+
+            plan_flat = ls.build_sort_plan(stage_flat, roms, "ps1", audit_passed=True)
+            self.assertTrue(all(it.action == "flag_cue_conflict" and it.user_choice == "skip" for it in plan_flat.items))
+            res_flat = ls.execute_sort_plan(plan_flat, manifest_dir=tools, recycle_fn=lambda _p: None)
+            self.assertEqual(res_flat.moved, 0)
+            self.assertEqual(res_flat.skipped, 2)
+            # No orphaned [conflict-xxxx].bin created; both staged and existing untouched
+            self.assertEqual([p for p in (roms / "ps1").iterdir() if "Tekken 3" in p.name and "conflict" in p.name], [])
+            self.assertTrue((stage_flat / "Tekken 3 (USA).cue").is_file())
+            self.assertTrue((stage_flat / "Tekken 3 (USA).bin").is_file())
+
     def test_never_overwrite_same_hash_skip_and_diff_hash_keep_both(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

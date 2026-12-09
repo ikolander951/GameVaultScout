@@ -773,6 +773,9 @@ class SortPreviewDialog(QDialog):
             if item.action == "skip_duplicate":
                 combo.addItem("Skip (Duplicate)", "skip")
                 combo.setEnabled(False)
+            elif item.action == "flag_cue_conflict":
+                combo.addItem("Skip (CUE/BIN Conflict)", "skip")
+                combo.setEnabled(False)
             elif item.action == "create_m3u":
                 combo.addItem("Create .m3u", "sort")
                 combo.addItem("Skip", "skip")

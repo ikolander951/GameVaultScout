@@ -435,18 +435,75 @@ _DISC_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TRACK_TAG_RE = re.compile(
+    r"\s*\(\s*(?:Audio\s+)?Track\s*\d+(?:\s*of\s*\d+)?\s*\)",
+    re.IGNORECASE,
+)
+
+_DESCRIPTOR_LAUNCH_PRIORITY: dict[str, int] = {
+    ".cue": 0,
+    ".gdi": 1,
+    ".ccd": 2,
+    ".mds": 3,
+}
+
+_STANDALONE_LAUNCH_PRIORITY: dict[str, int] = {
+    ".chd": 10,
+    ".pbp": 11,
+    ".iso": 12,
+    ".cso": 13,
+    ".rvz": 14,
+    ".gcz": 15,
+    ".wbfs": 16,
+    ".wia": 17,
+    ".cdi": 18,
+    ".nrg": 19,
+}
+
+_TRACK_COMPANION_EXTS = frozenset({
+    ".bin",
+    ".raw",
+    ".wav",
+    ".img",
+    ".sub",
+    ".mdf",
+    ".pcm",
+    ".ape",
+    ".ogg",
+    ".mp3",
+    ".flac",
+})
+
+_CUE_FILE_DIRECTIVE_RE = re.compile(r'^\s*FILE\s+(?:"([^"]+)"|(\S+))', re.IGNORECASE | re.MULTILINE)
+
+
+def _norm_disc_token(tok: str) -> str:
+    t = (tok or "").strip()
+    if t.isdigit():
+        return str(int(t))
+    return t.upper()
+
+
+def is_track_companion_file(filename: str) -> bool:
+    p = Path(filename)
+    if p.suffix.lower() in _TRACK_COMPANION_EXTS:
+        return True
+    return _TRACK_TAG_RE.search(p.stem) is not None
+
 
 def extract_disc_info(filename: str) -> tuple[Optional[str], Optional[str]]:
     """
-    If `filename` is part of a multi-disc set, return (base_title_without_disc, disc_token).
+    If `filename` is part of a multi-disc set, return (base_title_without_disc_or_track, normalized_disc_token).
+    Strips `(Track NN)` tags as well so multi-track CUE+BIN discs group with their `.cue`.
     Otherwise return (None, None).
     """
     stem = Path(filename).stem
     m = _DISC_TAG_RE.search(stem)
     if not m:
         return None, None
-    disc_tok = m.group(1)
-    base_title = _DISC_TAG_RE.sub("", stem).strip()
+    disc_tok = _norm_disc_token(m.group(1))
+    base_title = _DISC_TAG_RE.sub("", stem)
+    base_title = _TRACK_TAG_RE.sub("", base_title).strip()
     base_title = re.sub(r"\s{2,}", " ", base_title)
     return base_title, disc_tok
 
@@ -457,12 +514,109 @@ def _disc_sort_key(filename: str) -> tuple[int, str]:
         return (9999, filename.lower())
     if tok.isdigit():
         return (int(tok), filename.lower())
-    return (ord(tok.upper()), filename.lower())
+    return (1000 + ord(tok.upper()[0]), filename.lower())
+
+
+def select_m3u_launch_entries(disc_filenames: Iterable[str]) -> list[str]:
+    """
+    Select exactly ONE launchable entry per disc in numeric disc order:
+      - Descriptor files (.cue, .gdi, .ccd, .mds) always take precedence over track/image files.
+      - Standalone disc images (.chd, .iso, .pbp, etc.) are used when no descriptor exists for that disc.
+      - Track/companion files (.bin, .raw, .img, .sub, (Track NN), etc.) are NEVER listed in the .m3u.
+    """
+    per_disc: dict[str, list[tuple[int, str]]] = {}
+    for raw_name in disc_filenames:
+        name = Path(raw_name).name
+        if is_track_companion_file(name):
+            continue
+        ext = Path(name).suffix.lower()
+        prio = _DESCRIPTOR_LAUNCH_PRIORITY.get(ext)
+        if prio is None:
+            prio = _STANDALONE_LAUNCH_PRIORITY.get(ext)
+        if prio is None:
+            continue
+        _, tok = extract_disc_info(name)
+        key = tok if tok is not None else name.lower()
+        per_disc.setdefault(key, []).append((prio, name))
+
+    chosen: list[str] = []
+    for candidates in per_disc.values():
+        candidates.sort(key=lambda pair: (pair[0], len(pair[1]), pair[1].lower()))
+        chosen.append(candidates[0][1])
+
+    chosen.sort(key=_disc_sort_key)
+    return chosen
 
 
 def build_m3u_content(disc_filenames: Iterable[str]) -> str:
-    ordered = sorted(disc_filenames, key=_disc_sort_key)
-    return "\n".join(ordered) + "\n"
+    launch_entries = select_m3u_launch_entries(disc_filenames)
+    if not launch_entries:
+        return ""
+    return "\n".join(launch_entries) + "\n"
+
+
+def _extract_descriptor_referenced_names(desc_path: Path) -> set[str]:
+    """Return lowercase basenames of companion track files referenced by a .cue/.gdi/.ccd descriptor."""
+    ext = desc_path.suffix.lower()
+    refs: set[str] = set()
+    if ext == ".cue":
+        try:
+            text = desc_path.read_text(encoding="utf-8", errors="ignore")
+            for m in _CUE_FILE_DIRECTIVE_RE.finditer(text):
+                raw = (m.group(1) or m.group(2) or "").strip()
+                if raw:
+                    refs.add(Path(raw.replace("\\", "/")).name.lower())
+        except OSError:
+            pass
+    elif ext == ".gdi":
+        try:
+            text = desc_path.read_text(encoding="utf-8", errors="ignore")
+            for line in text.splitlines()[1:]:
+                parts = re.findall(r'"([^"]+)"|(\S+)', line)
+                tokens = [a or b for a, b in parts]
+                if len(tokens) >= 5:
+                    refs.add(Path(tokens[4].replace("\\", "/")).name.lower())
+        except OSError:
+            pass
+    elif ext == ".ccd":
+        stem_low = desc_path.stem.lower()
+        refs.add(f"{stem_low}.img")
+        refs.add(f"{stem_low}.sub")
+    return refs
+
+
+def _build_descriptor_units(files: list[Path]) -> dict[Path, list[Path]]:
+    """
+    Map every file belonging to a descriptor-backed disc unit (.cue/.gdi/.ccd + its companion tracks)
+    to the full list of files in that unit.
+    """
+    by_dir_name: dict[tuple[Path, str], Path] = {(fp.parent, fp.name.lower()): fp for fp in files}
+    units_by_member: dict[Path, set[Path]] = {}
+
+    for fp in files:
+        if fp.suffix.lower() not in _DESCRIPTOR_LAUNCH_PRIORITY:
+            continue
+        members: set[Path] = {fp}
+        # 1. Explicit references parsed from .cue / .gdi / .ccd
+        for ref_name in _extract_descriptor_referenced_names(fp):
+            match = by_dir_name.get((fp.parent, ref_name))
+            if match is not None:
+                members.add(match)
+        # 2. Stem/track companions in the same directory (e.g. `Game (USA).bin` or `Game (USA) (Track 01).bin`)
+        desc_stem_low = fp.stem.lower()
+        for other in files:
+            if other.parent != fp.parent or other == fp:
+                continue
+            if not is_track_companion_file(other.name):
+                continue
+            other_stem_no_track = _TRACK_TAG_RE.sub("", other.stem).strip().lower()
+            if other_stem_no_track == desc_stem_low:
+                members.add(other)
+        if len(members) >= 2:
+            for m in members:
+                units_by_member.setdefault(m, set()).update(members)
+
+    return {m: sorted(group) for m, group in units_by_member.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -901,55 +1055,116 @@ def build_sort_plan(
     files = _collect_candidate_files(Path(target))
     plan = SortPlan(rom_root=rom_root, system_id=norm_sys)
 
-    # First pass: classify each file and group potential multi-disc sets
-    preliminary: list[tuple[Path, TagClassification, Optional[str], Optional[str], Optional[str]]] = []
+    # First pass: classify each file, link descriptor+track units, and group potential multi-disc sets
+    preliminary: list[tuple[Path, TagClassification, Optional[str], Optional[str], Optional[str], Optional[str]]] = []
     disc_groups: dict[tuple[str, str], list[Path]] = {}
+    disc_group_tokens: dict[tuple[str, str], set[str]] = {}
+    descriptor_units = _build_descriptor_units(files)
 
     for fp in files:
         tag_cls = classify_rom_tags(fp.name)
         bpc_match = match_better_on_pc(fp.name, better_on_pc_list)
         non_game_cat = detect_non_game_content(fp.name)
-        disc_title, _ = extract_disc_info(fp.name)
-        preliminary.append((fp, tag_cls, bpc_match, non_game_cat, disc_title))
-        if disc_title and not bpc_match and not non_game_cat:
-            disc_groups.setdefault((tag_cls.subfolder, disc_title), []).append(fp)
+        disc_title, disc_tok = extract_disc_info(fp.name)
+        preliminary.append((fp, tag_cls, bpc_match, non_game_cat, disc_title, disc_tok))
+        if disc_title and disc_tok and not bpc_match and not non_game_cat:
+            gkey = (tag_cls.subfolder, disc_title)
+            disc_groups.setdefault(gkey, []).append(fp)
+            disc_group_tokens.setdefault(gkey, set()).add(disc_tok)
 
-    # Multi-disc sets: >= 2 discs sharing (subfolder, base_title), never for 3do
+    # Identify true multi-disc sets: >= 2 DISTINCT launchable discs sharing (subfolder, base_title), never for 3do
+    true_multidisc_groups: set[tuple[str, str]] = set()
+    if norm_sys not in NO_M3U_SYSTEMS:
+        for gkey, gfiles in disc_groups.items():
+            if len(disc_group_tokens.get(gkey, set())) >= 2:
+                launch_entries = select_m3u_launch_entries([gf.name for gf in gfiles])
+                if len(launch_entries) >= 2:
+                    true_multidisc_groups.add(gkey)
+
     pending_m3u: list[SortPlanItem] = []
     m3u_created_groups: set[tuple[str, str]] = set()
-    group_m3u_dirs: dict[tuple[str, str], tuple[Path, bool]] = {}
+    group_m3u_dirs: dict[tuple[str, str], tuple[Path, bool, str]] = {}
     group_resolved_disc_names: dict[tuple[str, str], list[str]] = {}
     sys_dir = rom_root / norm_sys
 
-    for fp, tag_cls, bpc_match, non_game_cat, disc_title in preliminary:
+    # Pre-resolve ES-DE `<Title>.m3u\` directory per multi-disc group so descriptor+track units stay atomic
+    for gkey in sorted(true_multidisc_groups):
+        subfolder, disc_title = gkey
+        if subfolder.lower() in FORBIDDEN_SUBDIRS:
+            raise MediaJunctionProtectedError(f"Forbidden subfolder name: {subfolder}")
+        base_dir = sys_dir / subfolder if subfolder else sys_dir
+        cand_dir = base_dir / f"{disc_title}.m3u"
+        gfiles = disc_groups[gkey]
+
+        conflict_note = ""
+        needs_conflict_dir = False
+        if cand_dir.is_file():
+            needs_conflict_dir = True
+            conflict_note = f"existing file '{disc_title}.m3u' preserved"
+        elif cand_dir.is_dir():
+            # If any descriptor-backed disc (.cue/.gdi/.ccd + tracks) has a hash conflict in cand_dir,
+            # move the ENTIRE multi-disc set as one intact unit into a conflict .m3u/ folder so .cue
+            # FILE "..." references are never broken by an individual [conflict-xxxx] rename.
+            has_descriptor = any(gf in descriptor_units for gf in gfiles)
+            if has_descriptor:
+                for gf in gfiles:
+                    existing_member = cand_dir / gf.name
+                    if existing_member.is_file() and sha256_file(existing_member) != sha256_file(gf):
+                        needs_conflict_dir = True
+                        conflict_note = f"CUE/BIN hash conflict in '{disc_title}.m3u/' — kept whole set intact"
+                        break
+
+        if needs_conflict_dir:
+            counter = 1
+            while True:
+                suffix = " [conflict]" if counter == 1 else f" [conflict-{counter}]"
+                alt = base_dir / f"{disc_title}{suffix}.m3u"
+                if not alt.exists():
+                    cand_dir = alt
+                    break
+                counter += 1
+        group_m3u_dirs[gkey] = (cand_dir, needs_conflict_dir, conflict_note)
+
+    # Detect flat descriptor-unit conflicts (single-disc CUE+BIN or 3DO CUE+BIN) so we NEVER break .cue links
+    flat_cue_conflict_files: dict[Path, str] = {}
+    checked_flat_units: set[tuple[Path, ...]] = set()
+    for fp, tag_cls, bpc_match, non_game_cat, disc_title, _disc_tok in preliminary:
+        if bpc_match or non_game_cat:
+            continue
+        gkey = (tag_cls.subfolder, disc_title) if disc_title else None
+        if gkey is not None and gkey in true_multidisc_groups:
+            continue
+        unit = descriptor_units.get(fp)
+        if not unit:
+            continue
+        unit_key = tuple(unit)
+        if unit_key in checked_flat_units:
+            continue
+        checked_flat_units.add(unit_key)
+        base_dir = sys_dir / tag_cls.subfolder if tag_cls.subfolder else sys_dir
+        for member in unit:
+            dest_member = base_dir / member.name
+            if dest_member.is_file() and sha256_file(dest_member) != sha256_file(member):
+                reason = (
+                    f"CUE/BIN hash conflict with existing '{member.name}' — "
+                    "refused partial rename to preserve descriptor references"
+                )
+                for m in unit:
+                    flat_cue_conflict_files[m] = reason
+                break
+
+    for fp, tag_cls, bpc_match, non_game_cat, disc_title, _disc_tok in preliminary:
         if tag_cls.subfolder.lower() in FORBIDDEN_SUBDIRS:
             raise MediaJunctionProtectedError(f"Forbidden subfolder name: {tag_cls.subfolder}")
 
         base_dir = sys_dir / tag_cls.subfolder if tag_cls.subfolder else sys_dir
-        is_multidisc = (
-            norm_sys not in NO_M3U_SYSTEMS
-            and disc_title is not None
-            and len(disc_groups.get((tag_cls.subfolder, disc_title), [])) >= 2
-        )
+        gkey = (tag_cls.subfolder, disc_title) if disc_title is not None else None
+        is_multidisc = gkey is not None and gkey in true_multidisc_groups
 
-        # Flat folders for single-disc games and 3do; ES-DE directory-as-file `<Title>.m3u\` for multi-disc sets
         m3u_dir_conflict = False
-        if is_multidisc and disc_title is not None:
-            group_key = (tag_cls.subfolder, disc_title)
-            if group_key not in group_m3u_dirs:
-                cand_dir = base_dir / f"{disc_title}.m3u"
-                if cand_dir.is_file():
-                    m3u_dir_conflict = True
-                    counter = 1
-                    while True:
-                        suffix = " [conflict]" if counter == 1 else f" [conflict-{counter}]"
-                        alt = base_dir / f"{disc_title}{suffix}.m3u"
-                        if not alt.is_file():
-                            cand_dir = alt
-                            break
-                        counter += 1
-                group_m3u_dirs[group_key] = (cand_dir, m3u_dir_conflict)
-            dest_dir, m3u_dir_conflict = group_m3u_dirs[group_key]
+        m3u_conflict_note = ""
+        if is_multidisc and gkey is not None:
+            dest_dir, m3u_dir_conflict, m3u_conflict_note = group_m3u_dirs[gkey]
         else:
             dest_dir = base_dir
 
@@ -988,15 +1203,33 @@ def build_sort_plan(
             )
             continue
 
+        if fp in flat_cue_conflict_files:
+            reason = flat_cue_conflict_files[fp]
+            plan.items.append(
+                SortPlanItem(
+                    source=fp,
+                    destination=intended_dest,
+                    action="flag_cue_conflict",
+                    rule=f"{tag_cls.rule_label} · {reason}",
+                    subfolder=tag_cls.subfolder,
+                    system_id=norm_sys,
+                    flagged=True,
+                    flag_reason=reason,
+                    sha256=sha256_file(fp),
+                    user_choice="skip",
+                )
+            )
+            continue
+
         resolved_dest, action, src_sha, conflict_reason = _resolve_conflict_destination(fp, intended_dest)
         assert_not_media_path(rom_root, norm_sys, resolved_dest)
 
         rule_txt = tag_cls.rule_label
-        if is_multidisc and disc_title is not None:
+        if is_multidisc and gkey is not None:
             rule_txt = f"{rule_txt} (ES-DE multi-disc -> {dest_dir.name}/)"
-            if m3u_dir_conflict:
-                rule_txt = f"{rule_txt} · existing file '{disc_title}.m3u' preserved"
-            group_resolved_disc_names.setdefault((tag_cls.subfolder, disc_title), []).append(resolved_dest.name)
+            if m3u_dir_conflict and m3u_conflict_note:
+                rule_txt = f"{rule_txt} · {m3u_conflict_note}"
+            group_resolved_disc_names.setdefault(gkey, []).append(resolved_dest.name)
         elif norm_sys in NO_M3U_SYSTEMS and disc_title is not None:
             rule_txt = f"{rule_txt} (flat 3DO disc — no .m3u)"
         if conflict_reason:
@@ -1011,25 +1244,28 @@ def build_sort_plan(
                 subfolder=tag_cls.subfolder,
                 system_id=norm_sys,
                 flagged=(action == "move_conflict" or m3u_dir_conflict),
-                flag_reason=conflict_reason,
+                flag_reason=conflict_reason or m3u_conflict_note,
                 sha256=src_sha,
                 user_choice="skip" if action == "skip_duplicate" else "sort",
             )
         )
 
     # Queue ES-DE directory-as-file `<Title>.m3u/<Title>.m3u` playlist once per multi-disc group (never for 3do)
-    for group_key, (m3u_dir, m3u_dir_conflict) in group_m3u_dirs.items():
+    for group_key, (m3u_dir, m3u_dir_conflict, m3u_conflict_note) in group_m3u_dirs.items():
         if group_key in m3u_created_groups:
             continue
         m3u_created_groups.add(group_key)
-        subfolder, disc_title = group_key
-        disc_names = group_resolved_disc_names.get(group_key) or [gf.name for gf in disc_groups[group_key]]
+        subfolder, _disc_title = group_key
+        all_disc_names = group_resolved_disc_names.get(group_key) or [gf.name for gf in disc_groups[group_key]]
+        launch_entries = select_m3u_launch_entries(all_disc_names)
+        if not launch_entries:
+            continue
         m3u_dest = m3u_dir / m3u_dir.name
         assert_not_media_path(rom_root, norm_sys, m3u_dest)
-        m3u_body = build_m3u_content(disc_names)
-        rule_desc = f"ES-DE directory-as-file playlist ({len(disc_names)} discs -> {m3u_dir.name}/{m3u_dir.name})"
-        if m3u_dir_conflict:
-            rule_desc += f" · existing file '{disc_title}.m3u' preserved"
+        m3u_body = build_m3u_content(launch_entries)
+        rule_desc = f"ES-DE directory-as-file playlist ({len(launch_entries)} discs -> {m3u_dir.name}/{m3u_dir.name})"
+        if m3u_dir_conflict and m3u_conflict_note:
+            rule_desc += f" · {m3u_conflict_note}"
         pending_m3u.append(
             SortPlanItem(
                 source=disc_groups[group_key][0].parent,
@@ -1039,6 +1275,7 @@ def build_sort_plan(
                 subfolder=subfolder,
                 system_id=norm_sys,
                 flagged=m3u_dir_conflict,
+                flag_reason=m3u_conflict_note,
                 sha256=hashlib.sha256(m3u_body.encode("utf-8")).hexdigest(),
                 m3u_content=m3u_body,
                 user_choice="sort",
@@ -1091,7 +1328,9 @@ def execute_sort_plan(
         choice = (item.user_choice or "").strip().lower()
 
         # Respect user's explicit per-row override (skip / recycle / sort)
-        if choice == "skip" or (not choice and item.action in ("skip_duplicate", "skip_better_on_pc", "flag_non_game")):
+        if choice == "skip" or (
+            not choice and item.action in ("skip_duplicate", "skip_better_on_pc", "flag_non_game", "flag_cue_conflict")
+        ):
             result.skipped += 1
             continue
 
