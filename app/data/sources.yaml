@@ -60,20 +60,20 @@ sources:
     index:
       url: 'https://pdroms.de/files/{system_slug}/page/{page}'
       item_link:
-        css: 'main article a[href^="https://pdroms.de/files/"]'
+        css: 'main article .tile-title a[href^="https://pdroms.de/files/"]'
         exclude_regex: '/page/\d+|/system/|show_restricted|^https://pdroms\.de/files/[^/]+/?$'
       systems:
         nintendo-game-boy-advance-gba: Game Boy Advance
         nintendo-game-boy-gb-gbc: Game Boy (Color)
         nintendo-ds: Nintendo DS
-        nintendo-entertainment-system-nes: NES
-        super-nintendo-entertainment-system-snes: SNES
-        sega-megadrive-genesis: Sega Genesis / Mega Drive
+        nintendo-entertainment-system-nes-famicom: NES
+        super-nintendo-snes-super-famicom: SNES
+        sega-genesis-megadrive: Sega Genesis / Mega Drive
         sega-dreamcast: Sega Dreamcast
         sega-game-gear: Sega Game Gear
         atari-2600: Atari 2600
         commodore-64-c64: Commodore 64
-        sony-playstation-psx: PlayStation (PS1)
+        sony-playstation-ps1: PlayStation (PS1)
         sony-playstation-portable-psp: PSP
         miscellaneous: Miscellaneous
     item:

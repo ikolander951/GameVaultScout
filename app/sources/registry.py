@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import importlib.util
 import re
 import urllib.parse
 from dataclasses import dataclass
@@ -563,15 +564,45 @@ def parse_and_validate_sources_yaml(
 
 
 def _load_expected_digest() -> str:
-    try:
-        import _sources_digest as mod  # type: ignore[import-not-found]
-    except ImportError:
+    expected_app_dir = Path(__file__).resolve().parent.parent
+    raw_digest_path = expected_app_dir / "_sources_digest.py"
+    if raw_digest_path.is_symlink():
+        raise SourcesIntegrityError(
+            f"Refusing to load symlinked _sources_digest.py: {raw_digest_path}"
+        )
+    expected_digest_path = raw_digest_path.resolve()
+    if expected_digest_path.parent != expected_app_dir or not expected_digest_path.is_file():
+        raise SourcesIntegrityError(
+            "Bundled app/_sources_digest.py is missing; Legal Sources engine is disabled."
+        )
+
+    # Prefer package-relative import when imported under the 'app' package;
+    # never fall back to a top-level sys.path/CWD import.
+    if __package__ and "." in __package__:
         try:
-            from app import _sources_digest as mod  # type: ignore[no-redef]
+            from .. import _sources_digest as mod  # type: ignore[no-redef]
         except ImportError as exc:
             raise SourcesIntegrityError(
                 "Bundled app/_sources_digest.py is missing; Legal Sources engine is disabled."
             ) from exc
+    else:
+        spec = importlib.util.spec_from_file_location(
+            "app._sources_digest_bundled",
+            expected_digest_path,
+        )
+        if spec is None or spec.loader is None:
+            raise SourcesIntegrityError(
+                "Bundled app/_sources_digest.py could not be loaded; Legal Sources engine is disabled."
+            )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+    mod_file = getattr(mod, "__file__", None)
+    if not mod_file or Path(mod_file).resolve() != expected_digest_path:
+        raise SourcesIntegrityError(
+            "Refusing _sources_digest loaded from outside bundled app directory; Legal Sources engine is disabled."
+        )
+
     digest = getattr(mod, "SOURCES_YAML_SHA256", "")
     if not isinstance(digest, str) or len(digest) != 64:
         raise SourcesIntegrityError(

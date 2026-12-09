@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import posixpath
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -109,7 +110,8 @@ def eval_jsonpath(data: Any, expr: str) -> list[Any]:
 def normalize_license_url(raw_url: Any) -> Optional[tuple[str, str]]:
     """
     Parse a license URL into (normalized_host, normalized_path) or None if invalid.
-    Accepts http:// or https:// only; rejects userinfo and malformed URLs.
+    Accepts http:// or https:// only (default ports only); rejects userinfo, dot-segments
+    ('.' / '..' raw or percent-encoded), backslashes, and malformed URLs.
     """
     if isinstance(raw_url, (list, tuple)):
         if len(raw_url) == 1 and isinstance(raw_url[0], str):
@@ -119,16 +121,35 @@ def normalize_license_url(raw_url: Any) -> Optional[tuple[str, str]]:
     if not isinstance(raw_url, str):
         return None
     s = raw_url.strip()
-    if not s:
+    if not s or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in s):
         return None
     try:
         parsed = urllib.parse.urlsplit(s)
     except ValueError:
         return None
-    if parsed.scheme.lower() not in ("http", "https"):
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
         return None
-    if not parsed.netloc or "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+    if (
+        not parsed.netloc
+        or "\\" in parsed.netloc
+        or "@" in parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    expected_port = 443 if scheme == "https" else 80
+    if port is not None and port != expected_port:
+        return None
+    if ":" in parsed.netloc:
+        _, raw_port = parsed.netloc.rsplit(":", 1)
+        if raw_port != str(expected_port):
+            return None
+
     host = (parsed.hostname or "").strip().rstrip(".").lower()
     if not host:
         return None
@@ -136,17 +157,31 @@ def normalize_license_url(raw_url: Any) -> Optional[tuple[str, str]]:
         host = host.encode("idna").decode("ascii").lower()
     except UnicodeError:
         return None
-    path = (parsed.path or "/").lower()
-    if not path.startswith("/"):
-        path = "/" + path
-    return host, path
+
+    raw_path = parsed.path or "/"
+    if "\\" in raw_path or "%2f" in raw_path.lower() or "%5c" in raw_path.lower() or "%00" in raw_path.lower():
+        return None
+    decoded_path = urllib.parse.unquote(raw_path)
+    if "\\" in decoded_path or "\x00" in decoded_path:
+        return None
+    # Reject any '.' or '..' traversal segments before or after percent-decoding
+    for candidate_path in (raw_path, decoded_path):
+        for seg in candidate_path.split("/"):
+            if seg in (".", ".."):
+                return None
+
+    norm_path = posixpath.normpath(decoded_path.lower())
+    if not norm_path.startswith("/"):
+        norm_path = "/" + norm_path
+    return host, norm_path
 
 
 def is_license_url_allowed(raw_url: Any, allowed_prefixes: Sequence[str]) -> bool:
     """
     Strict allowlist check for license URLs (e.g. Creative Commons / CC0 / PD mark).
-    Matches exact host + path prefix (scheme-less, case-insensitive, trailing-slash normalized).
-    Rejects look-alike domains like creativecommons.org.evil.com.
+    Matches exact host + normalized path prefix (scheme-less, case-insensitive) and
+    requires at least one non-empty path segment after the prefix (e.g. /licenses/by/4.0).
+    Rejects traversal ('..'), bare prefixes, and look-alike domains like creativecommons.org.evil.com.
     """
     if not allowed_prefixes:
         return False
@@ -163,18 +198,23 @@ def is_license_url_allowed(raw_url: Any, allowed_prefixes: Sequence[str]) -> boo
                 pref = pref[len(scheme):]
         if "/" in pref:
             pref_host, pref_rest = pref.split("/", 1)
-            pref_path = "/" + pref_rest.rstrip("/")
+            pref_path = posixpath.normpath("/" + pref_rest).rstrip("/")
         else:
             pref_host = pref
             pref_path = ""
         pref_host = pref_host.rstrip(".")
         if host != pref_host:
             continue
-        if not pref_path:
-            return True
-        # Require path segment boundary match: '/licenses/by/4.0' matches '/licenses'
-        if path_no_trail == pref_path or path_no_trail.startswith(pref_path + "/"):
-            return True
+        if not pref_path or pref_path == "/":
+            segments = [seg for seg in path_no_trail.split("/") if seg]
+            if segments:
+                return True
+            continue
+        # Require path segment boundary AND at least one non-empty segment after pref_path
+        if path_no_trail.startswith(pref_path + "/"):
+            remainder = path_no_trail[len(pref_path) + 1 :]
+            if any(seg for seg in remainder.split("/")):
+                return True
     return False
 
 
@@ -501,7 +541,11 @@ class ConfigurableSource:
             except SourceNotAllowedError:
                 continue
             seen_urls.add(full_url)
-            title = anchor.get_text(" ", strip=True) or full_url.rsplit("/", 1)[-1]
+            title = (
+                anchor.get_text(" ", strip=True)
+                or str(anchor.get("aria-label") or "").strip()
+                or full_url.rsplit("/", 1)[-1]
+            )
             item_id = full_url.rstrip("/").rsplit("/", 1)[-1]
             items.append(
                 SourceItem(

@@ -3,9 +3,11 @@ from __future__ import annotations
 import ipaddress
 import math
 import re
+import threading
 import time
 import urllib.parse
-import urllib.request
+import urllib.robotparser
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Mapping, Optional
 
 from app_paths import GITHUB_REPO
@@ -22,6 +24,7 @@ from site_profiles import (
     SiteProfileManager,
     check_archive_org_restricted,
     compute_backoff_delay_ms,
+    parse_retry_after,
     sanitize_headers,
 )
 
@@ -91,7 +94,8 @@ def normalize_strict_host(url: str) -> str:
     - Scheme must be 'https' only.
     - Reject userinfo (user@host), whitespace/control chars, backslashes in authority.
     - Reject IP literals (IPv4, IPv6, numeric/hex/octal IPv4).
-    - Normalize lowercase, IDNA, strip port and single trailing dot.
+    - Reject any port other than absent or explicit 443.
+    - Normalize lowercase, IDNA, strip explicit :443 port and single trailing dot.
     """
     if not isinstance(url, str):
         raise SourceNotAllowedError("URL must be a string.")
@@ -115,11 +119,13 @@ def normalize_strict_host(url: str) -> str:
     if "@" in netloc or parsed.username is not None or parsed.password is not None:
         raise SourceNotAllowedError(f"URL userinfo (user@host) is forbidden: {url}")
 
-    # Validate port syntax if present
+    # Validate port syntax if present (only absent or explicit 443 is permitted for HTTPS)
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise SourceNotAllowedError(f"Invalid port in URL: {url}") from exc
+    if port is not None and port != 443:
+        raise SourceNotAllowedError(f"Non-standard HTTPS port {port} is forbidden: {url}")
 
     # Reject bracketed IPv6 literals immediately
     host_port = netloc
@@ -128,7 +134,9 @@ def normalize_strict_host(url: str) -> str:
 
     # Extract host before optional :port
     if ":" in host_port:
-        raw_host = host_port.rsplit(":", 1)[0]
+        raw_host, raw_port = host_port.rsplit(":", 1)
+        if raw_port != "443" or port != 443:
+            raise SourceNotAllowedError(f"Non-standard or invalid HTTPS port in URL: {url}")
     else:
         raw_host = host_port
 
@@ -178,15 +186,51 @@ def normalize_strict_host(url: str) -> str:
     return ascii_host
 
 
+def _extract_param_key(token: str) -> str:
+    key_raw = token.split("=", 1)[0]
+    return urllib.parse.unquote(key_raw).strip().lower()
+
+
 def _has_forbidden_query_param(url: str, forbidden: frozenset[str]) -> Optional[str]:
     if not forbidden:
         return None
-    parsed = urllib.parse.urlsplit(url)
-    if not parsed.query:
-        return None
-    for k, _ in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
-        if k.lower() in forbidden:
-            return k
+    parsed = urllib.parse.urlparse(url)
+    # 1. Standard query string parameters (handles both & and ; separated params)
+    if parsed.query:
+        for k, _ in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+            if k.lower() in forbidden:
+                return k
+        for part in re.split(r"[&;]", parsed.query):
+            if not part:
+                continue
+            k = _extract_param_key(part)
+            if k in forbidden:
+                return k
+
+    # 2. URL path parameters parsed by urlparse (e.g. /files/gba;show_restricted=1)
+    if parsed.params:
+        for part in re.split(r"[;&]", parsed.params):
+            if not part:
+                continue
+            k = _extract_param_key(part)
+            if k in forbidden:
+                return k
+
+    # 3. Path matrix parameters on any earlier segment (raw or percent-encoded ';')
+    if parsed.path:
+        for path_variant in (parsed.path, urllib.parse.unquote(parsed.path)):
+            if ";" not in path_variant:
+                continue
+            for seg in path_variant.split("/"):
+                if ";" not in seg:
+                    continue
+                _, param_tail = seg.split(";", 1)
+                for part in re.split(r"[;&]", param_tail):
+                    if not part:
+                        continue
+                    k = _extract_param_key(part)
+                    if k in forbidden:
+                        return k
     return None
 
 
@@ -258,33 +302,329 @@ def _append_query_params(url: str, params: Optional[Mapping[str, object]]) -> st
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
 
 
-class _LegalRobotsPolicyCache(RobotsPolicyCache):
-    """RobotsPolicyCache that always uses LEGAL_SOURCES_USER_AGENT."""
+_ROBOTS_MAX_BYTES = 512 * 1024
+_ROBOTS_FAIL_CLOSED_BACKOFF_S = 60.0
+_ROBOTS_FIELD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+_ROBOTS_GROUP_DIRECTIVES = frozenset({
+    "allow",
+    "disallow",
+    "crawl-delay",
+    "request-rate",
+    "visit-time",
+    "clean-param",
+    "noindex",
+})
+_ROBOTS_GLOBAL_DIRECTIVES = frozenset({
+    "sitemap",
+    "host",
+    "content-signal",
+    "content-usage",
+    "comment",
+})
 
-    @staticmethod
-    def _default_fetch(robots_url: str, timeout_s: int) -> Optional[str]:
-        req = urllib.request.Request(
-            robots_url,
-            headers={"User-Agent": LEGAL_SOURCES_USER_AGENT},
-            method="GET",
-        )
+
+def _read_robots_response_text(resp: object) -> str:
+    """Strictly decode a robots.txt response body, rejecting binary/invalid UTF-8."""
+    raw_bytes: Optional[bytes] = None
+    content = getattr(resp, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        raw_bytes = bytes(content[: _ROBOTS_MAX_BYTES])
+    else:
+        body = getattr(resp, "_body", None)
+        if isinstance(body, (bytes, bytearray)):
+            raw_bytes = bytes(body[: _ROBOTS_MAX_BYTES])
+
+    if raw_bytes is not None:
+        if b"\x00" in raw_bytes:
+            raise ValueError("robots.txt contains NUL bytes (binary content).")
         try:
-            with urllib.request.urlopen(req, timeout=min(10, timeout_s)) as resp:
-                if getattr(resp, "status", 200) >= 400:
-                    return None
-                return resp.read(256 * 1024).decode("utf-8", errors="replace")
-        except Exception:
-            return None
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"robots.txt is not valid UTF-8: {exc}") from exc
+    else:
+        raw_text = getattr(resp, "text", None)
+        if not isinstance(raw_text, str):
+            raise ValueError("robots.txt response body is not text.")
+        text = raw_text[: _ROBOTS_MAX_BYTES]
+
+    if "\x00" in text or "\ufffd" in text:
+        raise ValueError("robots.txt contains invalid/replacement characters.")
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 and ch not in ("\t", "\r", "\n"):
+            raise ValueError("robots.txt contains disallowed binary control characters.")
+    return text
+
+
+def _parse_robots_txt_strict(
+    text: str,
+    *,
+    robots_url: str,
+    content_type: Optional[str] = None,
+) -> urllib.robotparser.RobotFileParser:
+    """
+    Strictly validate and parse robots.txt content.
+    Raises ValueError on HTML/JSON/binary/malformed content so callers fail closed.
+    """
+    if content_type:
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        if media_type and media_type != "text/plain":
+            raise ValueError(f"Unexpected robots.txt Content-Type: {media_type!r}")
+
+    cleaned = text.lstrip("\ufeff")
+    stripped_whole = cleaned.lstrip()
+    if stripped_whole.startswith(("<", "{", "[")):
+        raise ValueError("robots.txt appears to be HTML/XML/JSON rather than robots.txt.")
+
+    saw_user_agent = False
+    saw_known_directive = False
+    non_empty_lines = 0
+
+    for line in cleaned.splitlines():
+        effective = line.split("#", 1)[0].strip()
+        if not effective:
+            continue
+        non_empty_lines += 1
+        if ":" not in effective:
+            raise ValueError(f"Malformed robots.txt line without colon: {effective[:80]!r}")
+        field_raw, val_raw = effective.split(":", 1)
+        field = field_raw.strip()
+        val = val_raw.strip()
+        if not _ROBOTS_FIELD_RE.fullmatch(field):
+            raise ValueError(f"Invalid robots.txt directive name: {field!r}")
+        fl = field.lower()
+        if fl == "user-agent":
+            if not val:
+                raise ValueError("Empty User-agent directive in robots.txt.")
+            saw_user_agent = True
+            saw_known_directive = True
+        elif fl in _ROBOTS_GROUP_DIRECTIVES:
+            if not saw_user_agent:
+                raise ValueError(f"robots.txt directive '{field}' appeared before any User-agent.")
+            if fl == "crawl-delay":
+                try:
+                    delay_val = float(val)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid Crawl-delay value in robots.txt: {val!r}") from exc
+                if not math.isfinite(delay_val) or delay_val < 0:
+                    raise ValueError(f"Invalid Crawl-delay value in robots.txt: {val!r}")
+            saw_known_directive = True
+        elif fl in _ROBOTS_GLOBAL_DIRECTIVES:
+            saw_known_directive = True
+
+    if non_empty_lines > 0 and not saw_known_directive:
+        raise ValueError("robots.txt contains no recognized directives.")
+
+    try:
+        parser = urllib.robotparser.RobotFileParser()
+        parser.set_url(robots_url)
+        parser.parse(cleaned.splitlines())
+    except Exception as exc:
+        raise ValueError(f"RobotFileParser failed to parse robots.txt: {exc}") from exc
+    return parser
+
+
+@dataclass(frozen=True)
+class _RobotsCacheEntry:
+    kind: str  # "parsed" | "allow_all" | "disallowed"
+    parser: Optional[urllib.robotparser.RobotFileParser] = None
+    expires_at: Optional[float] = None
+    reason: str = ""
+
+
+class _LegalRobotsPolicyCache(RobotsPolicyCache):
+    """
+    Gated, manual-redirect, fail-closed robots.txt policy cache for legal sources.
+
+    - Routes every robots.txt fetch through GatedSession._raw_get (allow_redirects=False,
+      honest LEGAL_SOURCES_USER_AGENT, no cookies, no curl_cffi impersonation).
+    - Gates the initial robots.txt URL, every manual redirect hop (max MAX_REDIRECTS),
+      and response.url against AllowlistGate for the owning source_id.
+    - Fails CLOSED (disallowed) on any network error, timeout, non-2xx response other
+      than 404, redirect to a disallowed/off-list URL, missing redirect Location,
+      excessive redirects, or unparsable robots.txt content.
+    """
+
+    def __init__(
+        self,
+        gate: AllowlistGate,
+        raw_get_fn: Callable[..., object],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        fail_closed_backoff_s: float = _ROBOTS_FAIL_CLOSED_BACKOFF_S,
+    ) -> None:
+        super().__init__(fetcher=None)
+        self._gate = gate
+        self._raw_get_fn = raw_get_fn
+        self._clock = clock
+        self._wall_clock = wall_clock
+        self._fail_closed_backoff_s = max(0.0, float(fail_closed_backoff_s))
+        self._legal_lock = threading.RLock()
+        self._legal_cache: dict[tuple[str, str], _RobotsCacheEntry] = {}
+
+    def clear(self) -> None:
+        super().clear()
+        with self._legal_lock:
+            self._legal_cache.clear()
+
+    def _fetch_policy_entry(self, origin: str, source_id: str, timeout_s: int) -> _RobotsCacheEntry:
+        current_url = f"{origin}/robots.txt"
+        headers = {
+            "User-Agent": LEGAL_SOURCES_USER_AGENT,
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        req_timeout = min(10, max(1, int(timeout_s)))
+
+        for hop in range(MAX_REDIRECTS + 1):
+            # Gate every robots.txt URL BEFORE sending any request
+            try:
+                self._gate.check(current_url, source_id)
+            except SourceNotAllowedError as exc:
+                return _RobotsCacheEntry(
+                    kind="disallowed",
+                    expires_at=self._clock() + self._fail_closed_backoff_s,
+                    reason=f"robots.txt URL disallowed by allowlist: {exc}",
+                )
+
+            try:
+                resp = self._raw_get_fn(
+                    current_url,
+                    headers=headers,
+                    timeout=req_timeout,
+                    stream=False,
+                )
+            except Exception as exc:
+                return _RobotsCacheEntry(
+                    kind="disallowed",
+                    expires_at=self._clock() + self._fail_closed_backoff_s,
+                    reason=f"network error fetching {current_url}: {exc}",
+                )
+
+            try:
+                resp_headers = getattr(resp, "headers", {}) or {}
+                resp_final_url = str(getattr(resp, "url", "") or current_url)
+
+                # Gate final URL reported by HTTP client as well
+                try:
+                    self._gate.check(resp_final_url, source_id)
+                except SourceNotAllowedError as exc:
+                    return _RobotsCacheEntry(
+                        kind="disallowed",
+                        expires_at=self._clock() + self._fail_closed_backoff_s,
+                        reason=f"robots.txt final URL disallowed by allowlist: {exc}",
+                    )
+
+                status_code = int(getattr(resp, "status_code", 0))
+
+                if status_code in _REDIRECT_STATUS_CODES:
+                    location = _get_header_ci(resp_headers, "Location")
+                    if not location:
+                        return _RobotsCacheEntry(
+                            kind="disallowed",
+                            expires_at=self._clock() + self._fail_closed_backoff_s,
+                            reason=f"robots.txt HTTP {status_code} redirect missing Location header",
+                        )
+                    if hop >= MAX_REDIRECTS:
+                        return _RobotsCacheEntry(
+                            kind="disallowed",
+                            expires_at=self._clock() + self._fail_closed_backoff_s,
+                            reason=f"robots.txt exceeded maximum redirect limit ({MAX_REDIRECTS})",
+                        )
+                    next_url = urllib.parse.urljoin(current_url, location.strip())
+                    try:
+                        self._gate.check(next_url, source_id)
+                    except SourceNotAllowedError as exc:
+                        return _RobotsCacheEntry(
+                            kind="disallowed",
+                            expires_at=self._clock() + self._fail_closed_backoff_s,
+                            reason=f"robots.txt redirect to disallowed target blocked: {exc}",
+                        )
+                    current_url = next_url
+                    continue
+
+                if status_code == 404:
+                    return _RobotsCacheEntry(kind="allow_all")
+
+                if 200 <= status_code < 300:
+                    ct = _get_header_ci(resp_headers, "Content-Type")
+                    try:
+                        body_text = _read_robots_response_text(resp)
+                        parser = _parse_robots_txt_strict(
+                            body_text,
+                            robots_url=current_url,
+                            content_type=ct,
+                        )
+                    except ValueError as exc:
+                        return _RobotsCacheEntry(
+                            kind="disallowed",
+                            expires_at=self._clock() + self._fail_closed_backoff_s,
+                            reason=f"unparsable robots.txt from {current_url}: {exc}",
+                        )
+                    return _RobotsCacheEntry(kind="parsed", parser=parser)
+
+                # Any non-2xx status other than 404 fails closed with backoff
+                retry_after_s = parse_retry_after(
+                    _get_header_ci(resp_headers, "Retry-After"),
+                    now_ts=self._wall_clock(),
+                )
+                backoff_s = max(self._fail_closed_backoff_s, retry_after_s or 0.0)
+                return _RobotsCacheEntry(
+                    kind="disallowed",
+                    expires_at=self._clock() + backoff_s,
+                    reason=f"robots.txt returned HTTP {status_code}",
+                )
+            finally:
+                _close_response(resp)
+
+        return _RobotsCacheEntry(
+            kind="disallowed",
+            expires_at=self._clock() + self._fail_closed_backoff_s,
+            reason=f"robots.txt exceeded maximum redirect limit ({MAX_REDIRECTS})",
+        )
+
+    def _get_entry(self, url: str, source_id: str, timeout_s: int) -> _RobotsCacheEntry:
+        try:
+            host = normalize_strict_host(url)
+        except SourceNotAllowedError as exc:
+            return _RobotsCacheEntry(
+                kind="disallowed",
+                reason=f"invalid URL for robots.txt check: {exc}",
+            )
+        origin = f"https://{host}"
+        key = (source_id, origin)
+        now = self._clock()
+        with self._legal_lock:
+            cached = self._legal_cache.get(key)
+            if cached is not None and (cached.expires_at is None or now < cached.expires_at):
+                return cached
+
+        entry = self._fetch_policy_entry(origin, source_id, timeout_s)
+        with self._legal_lock:
+            self._legal_cache[key] = entry
+        return entry
+
+    def check_url_for_source(
+        self,
+        url: str,
+        source_id: str,
+        profile: SiteProfile,
+    ) -> tuple[bool, Optional[float], str]:
+        # Always enforce robots.txt regardless of profile.respect_robots_txt
+        entry = self._get_entry(url, source_id, profile.timeout_s)
+        if entry.kind == "allow_all":
+            return True, None, ""
+        if entry.kind == "disallowed" or entry.parser is None:
+            return False, None, entry.reason or "robots.txt policy failed closed"
+        allowed = bool(entry.parser.can_fetch(LEGAL_SOURCES_USER_AGENT, url))
+        delay_raw = entry.parser.crawl_delay(LEGAL_SOURCES_USER_AGENT)
+        crawl_delay = float(delay_raw) if delay_raw is not None else None
+        reason = "" if allowed else "disallowed by robots.txt rules"
+        return allowed, crawl_delay, reason
 
     def check_url(self, url: str, profile: SiteProfile) -> tuple[bool, Optional[float]]:
-        # Always enforce robots.txt regardless of profile.respect_robots_txt
-        parser = self._get_parser(url, profile.timeout_s)
-        if parser is None:
-            return True, None
-        allowed = bool(parser.can_fetch(LEGAL_SOURCES_USER_AGENT, url))
-        delay_raw = parser.crawl_delay(LEGAL_SOURCES_USER_AGENT)
-        crawl_delay = float(delay_raw) if delay_raw is not None else None
-        return allowed, crawl_delay
+        # Without source_id context we cannot gate robots.txt against a source allowlist; fail closed.
+        return False, None
 
 
 class GatedSession:
@@ -312,11 +652,14 @@ class GatedSession:
         self.gate = gate
         self.site_profiles = site_profiles
         self.controller = controller or AdaptiveHostController()
-        self.robots_cache = robots_cache or _LegalRobotsPolicyCache()
         self.timeout = timeout
         self.status_cb = status_cb
         self._sleep = sleep_fn
         self._http_get_fn = http_get_fn
+        self.robots_cache = robots_cache or _LegalRobotsPolicyCache(
+            gate=self.gate,
+            raw_get_fn=self._raw_get,
+        )
 
     def effective_profile(self, spec: "SourceSpec", url: str) -> SiteProfile:
         """
@@ -403,9 +746,18 @@ class GatedSession:
             allow_redirects=False,
         )
 
-    def _check_robots_forced(self, url: str, profile: SiteProfile, host: str) -> Optional[float]:
+    def _check_robots_forced(self, url: str, source_id: str, profile: SiteProfile, host: str) -> Optional[float]:
         # Force respect_robots_txt=True even if a caller passed a standard RobotsPolicyCache
         enforced = SiteProfile(**{**profile.__dict__, "respect_robots_txt": True, "cookies": "", "headers": {}})
+        if isinstance(self.robots_cache, _LegalRobotsPolicyCache):
+            allowed, robots_delay_s, reason = self.robots_cache.check_url_for_source(url, source_id, enforced)
+            if not allowed:
+                detail = f" ({reason})" if reason else ""
+                raise RobotsDisallowedError(
+                    f"Blocked by {host}/robots.txt for {LEGAL_SOURCES_USER_AGENT}{detail}. "
+                    "robots.txt enforcement cannot be disabled for legal sources."
+                )
+            return robots_delay_s
         allowed, robots_delay_s = self.robots_cache.check_url(url, enforced)
         if not allowed:
             raise RobotsDisallowedError(
@@ -436,7 +788,7 @@ class GatedSession:
             profile = self.effective_profile(spec, current_url)
             req_timeout = timeout or profile.timeout_s
 
-            robots_delay_s = self._check_robots_forced(current_url, profile, host)
+            robots_delay_s = self._check_robots_forced(current_url, source_id, profile, host)
             min_delay_ms = int(robots_delay_s * 1000) if robots_delay_s and robots_delay_s > 0 else 0
             self._emit_status(current_url, profile)
 
