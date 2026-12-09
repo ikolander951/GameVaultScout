@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GameVault Scout — Changelog</title>
+<style>
+  body {
+    background: #0d1117;
+    color: #e6edf3;
+    font-family: "Segoe UI", Inter, system-ui, sans-serif;
+    margin: 0;
+    padding: 40px 20px;
+  }
+  .container {
+    max-width: 780px;
+    margin: 0 auto;
+  }
+  h1 {
+    font-size: 26px;
+    margin-bottom: 6px;
+    color: #58a6ff;
+  }
+  .subtitle {
+    color: #8b949e;
+    margin-bottom: 32px;
+  }
+  .timeline {
+    position: relative;
+    border-left: 2px solid #30363d;
+    padding-left: 26px;
+  }
+  .entry {
+    position: relative;
+    background: #161b22;
+    border: 1px solid #30363d;
+    border-radius: 10px;
+    padding: 18px 20px;
+    margin-bottom: 24px;
+  }
+  .entry::before {
+    content: "";
+    position: absolute;
+    left: -34px;
+    top: 22px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #58a6ff;
+    border: 2px solid #0d1117;
+  }
+  .ver {
+    font-size: 16px;
+    font-weight: 700;
+    color: #e6edf3;
+  }
+  .date {
+    font-size: 12px;
+    color: #8b949e;
+    margin-left: 10px;
+  }
+  ul {
+    margin: 10px 0 0 18px;
+    padding: 0;
+    line-height: 1.6;
+  }
+</style>
+</head>
+<body>
+  <div class="container">
+    <h1>GameVault Scout — Timeline Changelog</h1>
+    <div class="subtitle">Universal Game Scraper, Quarantine Downloader &amp; Security Auditor</div>
+    <div class="timeline">
+      <div class="entry">
+        <div><span class="ver">v2.1.0</span><span class="date">2026-12-04</span></div>
+        <ul>
+          <li>Redesigned Windows 11 desktop UI &amp; UX with a left navigation rail (<code>NavRail</code>), pure <code>QPainterPath</code> HiDPI vector icons, <code>AppProxyStyle</code> crisp checkboxes/dropdowns, and rounded pill status badges.</li>
+          <li>Added System Auto / Obsidian Dark / Daylight Light theme engine powered by <code>darkdetect</code> and live Win32 DWM titlebar, border, and rounded-corner chrome styling.</li>
+          <li>Added new <strong>Vault &amp; Quarantine</strong> view showing live staging/library stats, quick audit actions, and Explorer integration.</li>
+          <li>Upgraded <strong>Scout &amp; Download</strong> with clipboard paste button, recent URLs history menu, segmented filter chips, sortable columns, right-click actions, and live speed/ETA telemetry bar.</li>
+          <li>Upgraded <strong>Security Auditor</strong> with drag-and-drop overlay, 4-layer visual security breakdown, severity filter chips, copy/export (HTML &amp; JSON) reports, and non-blocking toast notifications.</li>
+          <li>Added global keyboard shortcuts (<code>Ctrl+1..4</code>, <code>Ctrl+L</code>, <code>Ctrl+F</code>, <code>Ctrl+E</code>, <code>F5</code>) and persistent window geometry.</li>
+        </ul>
+      </div>
+      <div class="entry">
+        <div><span class="ver">v2.0.0</span><span class="date">2026-12-04</span></div>
+        <ul>
+          <li>Packaged as a standalone 64-bit Windows desktop application (<code>GameVaultScout.exe</code>) with embedded Python 3.12 + PySide6 runtime — zero Python installation or batch files required.</li>
+          <li>Added native Windows launcher with embedded multi-resolution app icon, PerMonitorV2 DPI manifest, Windows 10/11 dark title bar, and taskbar AppUserModelID integration.</li>
+          <li>Added Windows Setup Installer (<code>GameVaultScout-2.0.0-Setup.exe</code>) with Start Menu, Desktop shortcut, Explorer folder context menu (<code>--audit</code>), and Add/Remove Programs uninstaller.</li>
+          <li>Added Portable ZIP release (<code>GameVaultScout-2.0.0-Portable-win64.zip</code>) storing configuration and logs locally inside <code>data/</code>.</li>
+          <li>Added native Menu Bar, System Tray notifications, Drag-and-Drop folder/file auditing, Runtime &amp; Tools Status card, safe AppData config paths, and crash logging.</li>
+        </ul>
+      </div>
+      <div class="entry">
+        <div><span class="ver">v1.1</span><span class="date">2026-12-04</span></div>
+        <ul>
+          <li>Fixed <code>run.bat</code> to bypass the Windows Microsoft Store Python alias by auto-detecting <code>py -3</code> and standard Python 3 install paths.</li>
+          <li>Added automatic Python 3.12 installation via <code>winget</code> if no Python 3 runtime is found on the system.</li>
+          <li>Packaged all files directly at the ZIP root with a timeline HTML changelog.</li>
+        </ul>
+      </div>
+      <div class="entry">
+        <div><span class="ver">v1.0</span><span class="date">2026-12-04</span></div>
+        <ul>
+          <li>Initial release of GameVault Scout with PySide6 dark UI.</li>
+          <li>Added site-agnostic scraper (<code>scraper.py</code>) with Cloudflare TLS impersonation and resumable quarantine downloader (<code>downloader.py</code>).</li>
+          <li>Added multi-layer security auditor (<code>security_audit.py</code>) with Windows Defender CLI, magic-byte header spoof detection, heuristics, optional VirusTotal hash lookup, and 13 console/PC folder structure profiles (<code>system_profiles.py</code>).</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

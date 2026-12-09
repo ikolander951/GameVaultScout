@@ -1,0 +1,2631 @@
+from __future__ import annotations
+
+import ctypes
+import html
+import json
+import os
+import platform
+import shutil
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+import PySide6
+from PySide6.QtCore import QPoint, QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QColor,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
+    QFont,
+    QIcon,
+    QKeySequence,
+    QPixmap,
+    QShortcut,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app_paths import (
+    APP_NAME,
+    APP_USER_MODEL_ID,
+    APP_VERSION,
+    get_app_root,
+    get_assets_dir,
+    get_config_path,
+    get_log_dir,
+    is_portable_mode,
+)
+from downloader import DownloadAndAuditWorker, StandaloneAuditWorker, find_7z_executable
+from scraper import ScrapedItem, UniversalGameScraper
+from security_audit import AuditFinding, AuditReport, GameSecurityAuditor
+from system_profiles import SYSTEM_PROFILES, detect_system_from_text
+from ui_icons import get_icon, get_pixmap
+from ui_theme import (
+    DARK_PALETTE,
+    ThemePalette,
+    apply_windows_chrome,
+    build_stylesheet,
+    resolve_theme,
+)
+from ui_widgets import (
+    AppProxyStyle,
+    DownloadTelemetryBar,
+    DropOverlay,
+    EmptyStateWidget,
+    FilterChipBar,
+    NavRail,
+    SecurityLayersBar,
+    StatusBadgeDelegate,
+    ToastManager,
+    _repolish,
+)
+
+APP_DIR = Path(__file__).resolve().parent
+
+
+@dataclass
+class VaultEntry:
+    name: str
+    location_label: str
+    path: Path
+    file_count: int
+    total_bytes: int
+    modified_ts: float
+    system_id: str
+    kind: str  # "quarantine" | "library"
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    val = float(num_bytes)
+    for unit in ("KB", "MB", "GB", "TB"):
+        val /= 1024.0
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}" if unit == "KB" else f"{val:.2f} {unit}"
+    return f"{num_bytes} B"
+
+
+def _format_duration(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    if sec < 60:
+        return f"{sec}s"
+    mins, rem = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m {rem:02d}s"
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}h {mins:02d}m"
+
+
+def _set_windows_app_id() -> None:
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:
+        pass
+
+
+def _load_app_icon() -> QIcon:
+    assets_dir = get_assets_dir()
+    for candidate in (
+        assets_dir / "GameVaultScout.ico",
+        assets_dir / "icon_256.png",
+        assets_dir / "icon_64.png",
+    ):
+        if candidate.exists():
+            icon = QIcon(str(candidate))
+            if not icon.isNull():
+                return icon
+    return QIcon()
+
+
+def _apply_app_metadata_and_icon(qt_app: QApplication) -> QIcon:
+    qt_app.setApplicationName(APP_NAME)
+    qt_app.setApplicationDisplayName(APP_NAME)
+    qt_app.setApplicationVersion(APP_VERSION)
+    qt_app.setOrganizationName("GameVault")
+    icon = _load_app_icon()
+    if not icon.isNull():
+        qt_app.setWindowIcon(icon)
+    return icon
+
+
+class ScrapeWorker(QThread):
+    finished_items = Signal(list)
+    failed = Signal(str)
+
+    def __init__(self, url: str) -> None:
+        super().__init__()
+        self.url = url
+
+    def run(self) -> None:
+        try:
+            scraper = UniversalGameScraper()
+            items = scraper.scrape_url(self.url, include_subpages=True)
+            self.finished_items.emit(items)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class GameVaultScoutWindow(QMainWindow):
+    def __init__(self, initial_audit_path: Optional[str] = None, persist_state: bool = True) -> None:
+        super().__init__()
+        self._persist_state = persist_state
+        self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — Universal Game Scraper, Downloader & Security Auditor")
+        self.setMinimumSize(980, 640)
+        self.setAcceptDrops(True)
+
+        self._chrome_applied_once = False
+        self._app_icon = _load_app_icon()
+        if not self._app_icon.isNull():
+            self.setWindowIcon(self._app_icon)
+
+        self.config_path = get_config_path()
+        self.config = self._load_config()
+        w = max(980, min(3840, int(self.config.get("window_width", 1240))))
+        h = max(640, min(2160, int(self.config.get("window_height", 800))))
+        self.resize(w, h)
+
+        self._theme_mode: str = str(self.config.get("theme_mode", "system") or "system")
+        self._palette: ThemePalette = resolve_theme(self._theme_mode)
+
+        self.scraped_items: list[ScrapedItem] = []
+        self.last_report: Optional[AuditReport] = None
+        self.scrape_worker: Optional[ScrapeWorker] = None
+        self.dl_worker: Optional[DownloadAndAuditWorker] = None
+        self.audit_worker: Optional[StandaloneAuditWorker] = None
+        self.tray_icon: Optional[QSystemTrayIcon] = None
+
+        self._quarantine_entries: list[VaultEntry] = []
+        self._library_entries: list[VaultEntry] = []
+        self._vault_demo_mode = False
+        self._dl_start_time = 0.0
+        self._dl_last_bytes = 0
+        self._dl_last_time = 0.0
+        self._dl_speed_bps = 0.0
+        self._vt_revealed = False
+
+        # Core shell: Left NavRail + Right Stacked Pages
+        central = QWidget()
+        shell_layout = QHBoxLayout(central)
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.setSpacing(0)
+
+        self.nav_rail = NavRail()
+        self.nav_rail.page_selected.connect(self._switch_page)
+        self.nav_rail.theme_selected.connect(lambda mode: self.apply_theme(mode, save=True))
+
+        self.pages = QStackedWidget()
+        shell_layout.addWidget(self.nav_rail)
+        shell_layout.addWidget(self.pages, 1)
+        self.setCentralWidget(central)
+
+        self._build_menu_bar()
+        self._build_scout_page()
+        self._build_auditor_page()
+        self._build_vault_page()
+        self._build_settings_page()
+        self._install_shortcuts()
+        self._setup_tray_icon()
+
+        self.toast = ToastManager(self)
+        self.drop_overlay = DropOverlay(self)
+
+        self.apply_theme(self._theme_mode, save=False)
+        self._refresh_runtime_status_card()
+        self._refresh_vault_view(silent=True)
+        self._update_scout_action_states()
+        self._update_auditor_action_states()
+
+        if initial_audit_path:
+            self._load_audit_target(initial_audit_path)
+
+    # ------------------------------------------------------------------
+    # Qt Lifecycle Events
+    # ------------------------------------------------------------------
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        if not self._chrome_applied_once:
+            self._chrome_applied_once = True
+            apply_windows_chrome(int(self.winId()), self._palette)
+        self.toast.reposition()
+        self.drop_overlay.sync_geometry(self)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if hasattr(self, "toast"):
+            self.toast.reposition()
+        if hasattr(self, "drop_overlay"):
+            self.drop_overlay.sync_geometry(self)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    self.drop_overlay.sync_geometry(self)
+                    self.drop_overlay.setVisible(True)
+                    self.drop_overlay.raise_()
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # type: ignore[override]
+        self.drop_overlay.setVisible(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
+        self.drop_overlay.setVisible(False)
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                local_path = url.toLocalFile()
+                if local_path:
+                    self._load_audit_target(local_path)
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self.dl_worker and self.dl_worker.isRunning():
+            ans = QMessageBox.question(
+                self,
+                "Download In Progress",
+                "A download is currently active in Quarantine. Cancel it and exit?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                event.ignore()
+                return
+            self.dl_worker.cancel()
+
+        for worker in (self.dl_worker, self.scrape_worker, self.audit_worker):
+            if worker and worker.isRunning():
+                worker.wait(3000)
+
+        if self._persist_state:
+            self._save_window_state()
+
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
+
+        super().closeEvent(event)
+
+    # ------------------------------------------------------------------
+    # Theme Engine
+    # ------------------------------------------------------------------
+    def apply_theme(self, mode: str, save: bool = True) -> None:
+        norm = (mode or "system").strip().lower()
+        if norm not in ("system", "dark", "light"):
+            norm = "system"
+        self._theme_mode = norm
+        self._palette = resolve_theme(norm)
+        p = self._palette
+
+        qt_app = QApplication.instance()
+        if qt_app is not None:
+            style = qt_app.style()
+            if isinstance(style, AppProxyStyle):
+                style.set_palette_tokens(p)
+            qt_app.setStyleSheet(build_stylesheet(p))
+
+        if self.isVisible():
+            apply_windows_chrome(int(self.winId()), p)
+
+        # Navigation & Overlays
+        self.nav_rail.apply_theme(p, norm)
+        self.toast.apply_palette(p)
+        self.drop_overlay.apply_palette(p)
+
+        # Menu theme radio sync
+        for m, act in self.theme_menu_actions.items():
+            act.setChecked(m == norm)
+
+        # Scout icons & delegates
+        self.scout_badge_delegate.set_palette(p)
+        self.paste_url_btn.setIcon(get_icon("clipboard", p.text_secondary, 16))
+        self.recent_url_btn.setIcon(get_icon("clock", p.text_secondary, 16))
+        self.scrape_btn.setIcon(get_icon("search", "#ffffff", 15))
+        self.scout_empty_state.apply_palette(p)
+        self.scout_empty_cta.setIcon(get_icon("clipboard", "#ffffff", 15))
+        self.dl_btn.setIcon(get_icon("download", "#ffffff", 15))
+        self.open_page_btn.setIcon(get_icon("layers", p.text_primary, 15))
+        self.copy_url_btn.setIcon(get_icon("copy", p.text_primary, 15))
+        self.browser_btn.setIcon(get_icon("external_link", p.text_primary, 15))
+        self.download_banner.apply_palette(p)
+
+        # Auditor icons & delegates
+        self.audit_badge_delegate.set_palette(p)
+        self.export_report_btn.setIcon(get_icon("file_export", p.text_primary, 15))
+        self.browse_folder_btn.setIcon(get_icon("folder", p.text_primary, 15))
+        self.browse_file_btn.setIcon(get_icon("file", p.text_primary, 15))
+        self.run_audit_btn.setIcon(get_icon("shield", "#ffffff", 15))
+        self.audit_empty_state.apply_palette(p)
+        self.audit_empty_folder_btn.setIcon(get_icon("folder", "#ffffff", 15))
+        self.audit_empty_file_btn.setIcon(get_icon("file", p.text_primary, 15))
+        self.re_audit_btn.setIcon(get_icon("refresh", p.text_primary, 14))
+        self.clean_junk_btn.setIcon(get_icon("broom", p.text_primary, 15))
+        self.approve_move_btn.setIcon(get_icon("check", "#ffffff", 15))
+        self.nuke_btn.setIcon(get_icon("trash", "#ffffff", 15))
+
+        if self.last_report is not None:
+            self._update_verdict_banner(self.last_report)
+            self.security_layers_bar.update_from_report(self.last_report, p)
+        else:
+            self.security_layers_bar.reset(p)
+
+        # Vault icons
+        self.refresh_vault_btn.setIcon(get_icon("refresh", p.text_primary, 15))
+        self.vault_open_quar_btn.setIcon(get_icon("folder", p.text_primary, 14))
+        self.vault_open_lib_btn.setIcon(get_icon("folder", p.text_primary, 14))
+        self.vault_empty_state.apply_palette(p)
+        self.vault_audit_btn.setIcon(get_icon("shield", "#ffffff", 15))
+        self.vault_open_btn.setIcon(get_icon("external_link", p.text_primary, 15))
+        self.vault_delete_btn.setIcon(get_icon("trash", "#ffffff", 15))
+
+        # Settings icons & appearance segmented buttons
+        self.lib_browse_btn.setIcon(get_icon("folder", p.text_primary, 14))
+        self.lib_open_btn.setIcon(get_icon("external_link", p.text_primary, 14))
+        self.quar_browse_btn.setIcon(get_icon("folder", p.text_primary, 14))
+        self.quar_open_btn.setIcon(get_icon("external_link", p.text_primary, 14))
+        self.vt_eye_btn.setIcon(get_icon("eye_off" if self._vt_revealed else "eye", p.text_secondary, 16))
+        self.save_settings_btn.setIcon(get_icon("check", "#ffffff", 15))
+        self.refresh_tools_btn.setIcon(get_icon("refresh", p.text_primary, 14))
+        self.open_logs_btn.setIcon(get_icon("folder", p.text_primary, 14))
+
+        icons = {"system": "monitor", "dark": "moon", "light": "sun"}
+        for m, btn in self.settings_theme_buttons.items():
+            is_act = m == norm
+            btn.setProperty("active", "true" if is_act else "false")
+            col = "#ffffff" if is_act else p.text_secondary
+            btn.setIcon(get_icon(icons[m], col, 15))
+            _repolish(btn)
+
+        # Repaint delegates & tables while preserving selection and scroll state
+        self.results_table.viewport().update()
+        self.findings_table.viewport().update()
+        self.vault_table.viewport().update()
+
+        if save and self._persist_state:
+            self.config["theme_mode"] = norm
+            self._write_config_file()
+
+    # ------------------------------------------------------------------
+    # Navigation, Menu Bar, Shortcuts & Tray Icon
+    # ------------------------------------------------------------------
+    def _switch_page(self, idx: int) -> None:
+        if 0 <= idx < self.pages.count():
+            self.pages.setCurrentIndex(idx)
+            self.nav_rail.set_active_index(idx)
+            if idx == 2 and not self._vault_demo_mode:
+                self._refresh_vault_view(silent=True)
+
+    def _build_menu_bar(self) -> None:
+        menu_bar = self.menuBar()
+
+        # File
+        file_menu = menu_bar.addMenu("&File")
+        act_open_folder = QAction("Open Folder to Audit...", self)
+        act_open_folder.setShortcut(QKeySequence("Ctrl+O"))
+        act_open_folder.triggered.connect(self._menu_open_folder)
+        file_menu.addAction(act_open_folder)
+
+        act_open_file = QAction("Open File to Audit...", self)
+        act_open_file.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        act_open_file.triggered.connect(self._menu_open_file)
+        file_menu.addAction(act_open_file)
+
+        self.act_export_report = QAction("Export Audit Report...", self)
+        self.act_export_report.setShortcut(QKeySequence("Ctrl+E"))
+        self.act_export_report.setEnabled(False)
+        self.act_export_report.triggered.connect(self._export_audit_report)
+        file_menu.addAction(self.act_export_report)
+
+        file_menu.addSeparator()
+
+        act_open_lib = QAction("Open Library Folder", self)
+        act_open_lib.triggered.connect(self._open_library_folder)
+        file_menu.addAction(act_open_lib)
+
+        act_open_quar = QAction("Open Quarantine Folder", self)
+        act_open_quar.triggered.connect(self._open_quarantine_folder)
+        file_menu.addAction(act_open_quar)
+
+        act_open_logs = QAction("Open Logs Folder", self)
+        act_open_logs.triggered.connect(self._open_logs_folder)
+        file_menu.addAction(act_open_logs)
+
+        file_menu.addSeparator()
+
+        act_exit = QAction("E&xit", self)
+        act_exit.setShortcut(QKeySequence("Ctrl+Q"))
+        act_exit.triggered.connect(self.close)
+        file_menu.addAction(act_exit)
+
+        # View
+        view_menu = menu_bar.addMenu("&View")
+        for idx, label, shortcut in (
+            (0, "Scout && Download", "Ctrl+1"),
+            (1, "Security Auditor", "Ctrl+2"),
+            (2, "Vault && Quarantine", "Ctrl+3"),
+            (3, "Settings", "Ctrl+4"),
+        ):
+            act = QAction(label, self)
+            act.setShortcut(QKeySequence(shortcut))
+            act.triggered.connect(lambda _=False, i=idx: self._switch_page(i))
+            view_menu.addAction(act)
+
+        view_menu.addSeparator()
+        theme_menu = view_menu.addMenu("Theme")
+        theme_group = QActionGroup(self)
+        theme_group.setExclusive(True)
+        self.theme_menu_actions: dict[str, QAction] = {}
+        for mode, label in (
+            ("system", "System Auto"),
+            ("dark", "Obsidian Dark"),
+            ("light", "Daylight Light"),
+        ):
+            tact = QAction(label, self)
+            tact.setCheckable(True)
+            tact.triggered.connect(lambda _=False, m=mode: self.apply_theme(m, save=True))
+            theme_group.addAction(tact)
+            theme_menu.addAction(tact)
+            self.theme_menu_actions[mode] = tact
+
+        # Tools
+        tools_menu = menu_bar.addMenu("&Tools")
+        act_refresh_vault = QAction("Refresh Vault", self)
+        act_refresh_vault.setShortcut(QKeySequence("F5"))
+        act_refresh_vault.triggered.connect(lambda: self._refresh_vault_view(silent=False))
+        tools_menu.addAction(act_refresh_vault)
+
+        act_check_tools = QAction("Check Security Tools Status", self)
+        act_check_tools.triggered.connect(self._show_tools_status)
+        tools_menu.addAction(act_check_tools)
+
+        tools_menu.addSeparator()
+        act_settings = QAction("&Settings", self)
+        act_settings.setShortcut(QKeySequence("Ctrl+,"))
+        act_settings.triggered.connect(lambda: self._switch_page(3))
+        tools_menu.addAction(act_settings)
+
+        # Help
+        help_menu = menu_bar.addMenu("&Help")
+        act_shortcuts = QAction("Keyboard Shortcuts", self)
+        act_shortcuts.triggered.connect(self._show_shortcuts_dialog)
+        help_menu.addAction(act_shortcuts)
+
+        act_changelog = QAction("View Changelog", self)
+        act_changelog.triggered.connect(self._open_changelog)
+        help_menu.addAction(act_changelog)
+
+        act_about = QAction(f"About {APP_NAME}", self)
+        act_about.triggered.connect(self._show_about_dialog)
+        help_menu.addAction(act_about)
+
+    def _install_shortcuts(self) -> None:
+        sc_url = QShortcut(QKeySequence("Ctrl+L"), self)
+        sc_url.activated.connect(self._focus_url_input)
+
+        sc_filter = QShortcut(QKeySequence("Ctrl+F"), self)
+        sc_filter.activated.connect(self._focus_active_filter)
+
+    def _focus_url_input(self) -> None:
+        self._switch_page(0)
+        self.url_input.setFocus()
+        self.url_input.selectAll()
+
+    def _focus_active_filter(self) -> None:
+        cur = self.pages.currentIndex()
+        if cur == 0:
+            self.filter_input.setFocus()
+            self.filter_input.selectAll()
+        elif cur == 1:
+            self.audit_filter_input.setFocus()
+            self.audit_filter_input.selectAll()
+        elif cur == 2:
+            self.vault_filter_input.setFocus()
+            self.vault_filter_input.selectAll()
+
+    def _setup_tray_icon(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable() or self._app_icon.isNull():
+            return
+        tray = QSystemTrayIcon(self._app_icon, self)
+        tray.setToolTip(f"{APP_NAME} v{APP_VERSION}")
+
+        menu = QMenu(self)
+        act_show = QAction(f"Show {APP_NAME}", self)
+        act_show.triggered.connect(self._restore_from_tray)
+        menu.addAction(act_show)
+
+        act_lib = QAction("Open Library", self)
+        act_lib.triggered.connect(self._open_library_folder)
+        menu.addAction(act_lib)
+
+        act_quar = QAction("Open Quarantine", self)
+        act_quar.triggered.connect(self._open_quarantine_folder)
+        menu.addAction(act_quar)
+
+        menu.addSeparator()
+
+        act_quit = QAction("Quit", self)
+        act_quit.triggered.connect(self.close)
+        menu.addAction(act_quit)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self.tray_icon = tray
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (QSystemTrayIcon.DoubleClick, QSystemTrayIcon.Trigger):
+            self._restore_from_tray()
+
+    def _notify_user(self, title: str, message: str) -> None:
+        if (
+            self.tray_icon is not None
+            and hasattr(self, "notify_chk")
+            and self.notify_chk.isChecked()
+            and QSystemTrayIcon.supportsMessages()
+        ):
+            self.tray_icon.showMessage(title, message, QSystemTrayIcon.Information, 5000)
+
+    # ------------------------------------------------------------------
+    # Config & Recent URLs
+    # ------------------------------------------------------------------
+    def _load_config(self) -> dict:
+        defaults = {
+            "library_dir": str(Path.home() / "Games" / "GameVault"),
+            "quarantine_dir": str(Path.home() / "Games" / "GameVault" / "_quarantine"),
+            "vt_api_key": "",
+            "run_defender": True,
+            "auto_extract": True,
+            "desktop_notifications": True,
+            "theme_mode": "system",
+            "window_width": 1240,
+            "window_height": 800,
+            "recent_urls": [],
+        }
+        if self.config_path.exists():
+            try:
+                loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    defaults.update(loaded)
+            except Exception:
+                pass
+        return defaults
+
+    def _write_config_file(self) -> None:
+        if not self._persist_state:
+            return
+        try:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            self.config_path.write_text(json.dumps(self.config, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _save_window_state(self) -> None:
+        self.config["window_width"] = self.width()
+        self.config["window_height"] = self.height()
+        self.config["theme_mode"] = self._theme_mode
+        self._write_config_file()
+
+    def _save_config(self) -> None:
+        self.config["library_dir"] = self.lib_dir_input.text().strip()
+        self.config["quarantine_dir"] = self.quar_dir_input.text().strip()
+        self.config["vt_api_key"] = self.vt_key_input.text().strip()
+        self.config["run_defender"] = self.defender_chk.isChecked()
+        self.config["auto_extract"] = self.extract_chk.isChecked()
+        self.config["desktop_notifications"] = self.notify_chk.isChecked()
+        self.config["theme_mode"] = self._theme_mode
+        self._write_config_file()
+        self._refresh_vault_view(silent=True)
+        self.toast.show_toast("Settings saved successfully", tone="success")
+
+    def _record_recent_url(self, url: str) -> None:
+        urls = list(self.config.get("recent_urls") or [])
+        if url in urls:
+            urls.remove(url)
+        urls.insert(0, url)
+        self.config["recent_urls"] = urls[:10]
+        self._write_config_file()
+
+    # ------------------------------------------------------------------
+    # Page Helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _make_page_header(title: str, subtitle: str) -> tuple[QHBoxLayout, QLabel]:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 2)
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(3)
+        t = QLabel(title)
+        t.setObjectName("pageTitle")
+        s = QLabel(subtitle)
+        s.setObjectName("pageSubtitle")
+        col.addWidget(t)
+        col.addWidget(s)
+        row.addLayout(col, 1)
+        return row, t
+
+    @staticmethod
+    def _setup_click_sorting(table: QTableWidget) -> None:
+        header = table.horizontalHeader()
+        header.setSortIndicatorShown(False)
+        sort_state = {"col": -1, "order": Qt.AscendingOrder}
+
+        def _on_header_clicked(col: int) -> None:
+            if sort_state["col"] == col:
+                sort_state["order"] = Qt.DescendingOrder if sort_state["order"] == Qt.AscendingOrder else Qt.AscendingOrder
+            else:
+                sort_state["col"] = col
+                sort_state["order"] = Qt.AscendingOrder
+            header.setSortIndicatorShown(True)
+            header.setSortIndicator(col, sort_state["order"])
+            table.sortItems(col, sort_state["order"])
+
+        header.sectionClicked.connect(_on_header_clicked)
+
+    # ------------------------------------------------------------------
+    # Page 0: Scout & Download
+    # ------------------------------------------------------------------
+    def _build_scout_page(self) -> None:
+        page = QWidget()
+        page.setObjectName("pageContainer")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+
+        header_row, _ = self._make_page_header(
+            "Scout & Download",
+            "Scrape direct ROM/game archives and hoster mirrors into an isolated Quarantine sandbox.",
+        )
+        self.scout_summary_lbl = QLabel("Ready")
+        self.scout_summary_lbl.setObjectName("mutedLabel")
+        header_row.addWidget(self.scout_summary_lbl, 0, Qt.AlignBottom)
+        layout.addLayout(header_row)
+
+        # Command Bar Panel
+        cmd_panel = QFrame()
+        cmd_panel.setObjectName("panel")
+        cmd_layout = QHBoxLayout(cmd_panel)
+        cmd_layout.setContentsMargins(12, 10, 12, 10)
+        cmd_layout.setSpacing(8)
+
+        self.url_input = QLineEdit()
+        self.url_input.setPlaceholderText("Paste any game site, ROM directory index, or direct mirror URL (Ctrl+L)...")
+        self.url_input.setClearButtonEnabled(True)
+        self.url_input.returnPressed.connect(self._start_scrape)
+
+        self.paste_url_btn = QPushButton()
+        self.paste_url_btn.setObjectName("iconBtn")
+        self.paste_url_btn.setToolTip("Paste URL from clipboard")
+        self.paste_url_btn.setCursor(Qt.PointingHandCursor)
+        self.paste_url_btn.clicked.connect(self._paste_url_from_clipboard)
+
+        self.recent_url_btn = QPushButton()
+        self.recent_url_btn.setObjectName("iconBtn")
+        self.recent_url_btn.setToolTip("Recent scraped URLs")
+        self.recent_url_btn.setCursor(Qt.PointingHandCursor)
+        self.recent_url_btn.clicked.connect(self._show_recent_urls_menu)
+
+        self.scrape_system_combo = QComboBox()
+        self.scrape_system_combo.setMinimumWidth(190)
+        self.scrape_system_combo.addItem("Auto-Detect System", "auto")
+        for sid, prof in SYSTEM_PROFILES.items():
+            self.scrape_system_combo.addItem(prof.name, sid)
+
+        self.scrape_btn = QPushButton("Scrape URL")
+        self.scrape_btn.setObjectName("primaryBtn")
+        self.scrape_btn.setCursor(Qt.PointingHandCursor)
+        self.scrape_btn.clicked.connect(self._start_scrape)
+
+        cmd_layout.addWidget(self.url_input, 1)
+        cmd_layout.addWidget(self.paste_url_btn)
+        cmd_layout.addWidget(self.recent_url_btn)
+        cmd_layout.addWidget(self.scrape_system_combo)
+        cmd_layout.addWidget(self.scrape_btn)
+        layout.addWidget(cmd_panel)
+
+        # Filter & Search Row
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(12)
+        self.scout_filter_chips = FilterChipBar()
+        self.scout_filter_chips.set_items([
+            ("all", "All"),
+            ("direct", "Direct Ready"),
+            ("page", "Game Pages"),
+            ("browser", "Browser Mirrors"),
+        ])
+        self.scout_filter_chips.filter_changed.connect(lambda _k: self._render_scrape_table())
+
+        self.filter_input = QLineEdit()
+        self.filter_input.setPlaceholderText("Filter results...")
+        self.filter_input.setClearButtonEnabled(True)
+        self.filter_input.setMinimumWidth(220)
+        self.filter_input.setMaximumWidth(280)
+        self.filter_input.textChanged.connect(self._render_scrape_table)
+
+        filter_row.addWidget(self.scout_filter_chips, 1)
+        filter_row.addWidget(self.filter_input)
+        layout.addLayout(filter_row)
+
+        # Content Stack (Empty State vs Results Table)
+        self.scout_content_stack = QStackedWidget()
+
+        self.scout_empty_state = EmptyStateWidget(
+            "compass",
+            "Ready to Scout Any Site",
+            "Paste a category page, Myrient/Archive.org directory, or game mirror page above. "
+            "Pixeldrain, Gofile, MediaFire, GitHub, HuggingFace, and direct files stream straight to Quarantine.",
+        )
+        self.scout_empty_cta = QPushButton("Paste URL && Scrape")
+        self.scout_empty_cta.setObjectName("primaryBtn")
+        self.scout_empty_cta.setCursor(Qt.PointingHandCursor)
+        self.scout_empty_cta.clicked.connect(self._paste_and_scrape)
+        self.scout_empty_state.add_action_button(self.scout_empty_cta)
+
+        self.results_table = QTableWidget(0, 6)
+        self.results_table.setHorizontalHeaderLabels(["Title / Link", "Kind", "Hoster", "Download Mode", "System", "Size"])
+        self.results_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in range(1, 6):
+            self.results_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.results_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.results_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.results_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.results_table.setAlternatingRowColors(True)
+        self.results_table.setShowGrid(False)
+        self.results_table.verticalHeader().setVisible(False)
+        self.results_table.verticalHeader().setDefaultSectionSize(40)
+        self._setup_click_sorting(self.results_table)
+        self.results_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.results_table.customContextMenuRequested.connect(self._show_scout_context_menu)
+        self.results_table.cellDoubleClicked.connect(self._on_row_double_click)
+        self.results_table.itemSelectionChanged.connect(self._update_scout_action_states)
+
+        self.scout_badge_delegate = StatusBadgeDelegate(self.results_table)
+        self.results_table.setItemDelegateForColumn(3, self.scout_badge_delegate)
+
+        self.scout_content_stack.addWidget(self.scout_empty_state)
+        self.scout_content_stack.addWidget(self.results_table)
+        layout.addWidget(self.scout_content_stack, 1)
+
+        # Action Row
+        action_row = QHBoxLayout()
+        action_row.setSpacing(8)
+        self.dl_btn = QPushButton("Download to Quarantine && Audit")
+        self.dl_btn.setObjectName("successBtn")
+        self.dl_btn.setCursor(Qt.PointingHandCursor)
+        self.dl_btn.clicked.connect(self._start_download_selected)
+
+        self.open_page_btn = QPushButton("Scrape Selected Page")
+        self.open_page_btn.setCursor(Qt.PointingHandCursor)
+        self.open_page_btn.clicked.connect(self._scrape_selected_subpage)
+
+        self.copy_url_btn = QPushButton("Copy URL")
+        self.copy_url_btn.setCursor(Qt.PointingHandCursor)
+        self.copy_url_btn.clicked.connect(self._copy_selected_url)
+
+        self.browser_btn = QPushButton("Open in Browser")
+        self.browser_btn.setCursor(Qt.PointingHandCursor)
+        self.browser_btn.clicked.connect(self._open_selected_in_browser)
+
+        action_row.addWidget(self.dl_btn)
+        action_row.addWidget(self.open_page_btn)
+        action_row.addWidget(self.copy_url_btn)
+        action_row.addWidget(self.browser_btn)
+        action_row.addStretch(1)
+        layout.addLayout(action_row)
+
+        self.scrape_status = QLabel("Paste any URL and click Scrape URL.")
+        self.scrape_status.setObjectName("mutedLabel")
+        layout.addWidget(self.scrape_status)
+
+        # Download Telemetry Banner
+        self.download_banner = DownloadTelemetryBar()
+        self.download_banner.cancel_requested.connect(self._cancel_download)
+        layout.addWidget(self.download_banner)
+
+        self.pages.addWidget(page)
+
+    # ------------------------------------------------------------------
+    # Page 1: Security Auditor
+    # ------------------------------------------------------------------
+    def _build_auditor_page(self) -> None:
+        page = QWidget()
+        page.setObjectName("pageContainer")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+
+        header_row, _ = self._make_page_header(
+            "Security Auditor",
+            "Multi-layer malware inspection: Windows Defender, PE magic-bytes, heuristics, and folder layouts.",
+        )
+        self.export_report_btn = QPushButton("Export Report...")
+        self.export_report_btn.setCursor(Qt.PointingHandCursor)
+        self.export_report_btn.setEnabled(False)
+        self.export_report_btn.clicked.connect(self._export_audit_report)
+        header_row.addWidget(self.export_report_btn, 0, Qt.AlignBottom)
+        layout.addLayout(header_row)
+
+        # Path Bar Panel
+        path_panel = QFrame()
+        path_panel.setObjectName("panel")
+        top = QHBoxLayout(path_panel)
+        top.setContentsMargins(12, 10, 12, 10)
+        top.setSpacing(8)
+
+        self.audit_path_input = QLineEdit()
+        self.audit_path_input.setPlaceholderText("Select or drag & drop any downloaded game folder or file to inspect...")
+        self.audit_path_input.setClearButtonEnabled(True)
+
+        self.browse_folder_btn = QPushButton("Folder...")
+        self.browse_folder_btn.setCursor(Qt.PointingHandCursor)
+        self.browse_folder_btn.clicked.connect(self._browse_audit_folder)
+
+        self.browse_file_btn = QPushButton("File...")
+        self.browse_file_btn.setCursor(Qt.PointingHandCursor)
+        self.browse_file_btn.clicked.connect(self._browse_audit_file)
+
+        self.audit_system_combo = QComboBox()
+        self.audit_system_combo.setMinimumWidth(190)
+        for sid, prof in SYSTEM_PROFILES.items():
+            self.audit_system_combo.addItem(prof.name, sid)
+
+        self.run_audit_btn = QPushButton("Run Full Audit")
+        self.run_audit_btn.setObjectName("primaryBtn")
+        self.run_audit_btn.setCursor(Qt.PointingHandCursor)
+        self.run_audit_btn.clicked.connect(self._start_standalone_audit)
+
+        top.addWidget(self.audit_path_input, 1)
+        top.addWidget(self.browse_folder_btn)
+        top.addWidget(self.browse_file_btn)
+        top.addWidget(self.audit_system_combo)
+        top.addWidget(self.run_audit_btn)
+        layout.addWidget(path_panel)
+
+        # Stack: Empty drop state vs Report view
+        self.audit_content_stack = QStackedWidget()
+
+        self.audit_empty_state = EmptyStateWidget(
+            "upload",
+            "Drop Any Game Folder or File Here",
+            "Drag and drop onto GameVault Scout from Windows Explorer, or choose a target above to check PE headers, "
+            "double extensions, suspicious scripts, and authentic console directory structures.",
+            dashed_border=True,
+        )
+        self.audit_empty_folder_btn = QPushButton("Browse Folder...")
+        self.audit_empty_folder_btn.setObjectName("primaryBtn")
+        self.audit_empty_folder_btn.setCursor(Qt.PointingHandCursor)
+        self.audit_empty_folder_btn.clicked.connect(self._browse_audit_folder)
+
+        self.audit_empty_file_btn = QPushButton("Browse File...")
+        self.audit_empty_file_btn.setCursor(Qt.PointingHandCursor)
+        self.audit_empty_file_btn.clicked.connect(self._browse_audit_file)
+
+        self.audit_empty_state.add_action_button(self.audit_empty_folder_btn)
+        self.audit_empty_state.add_action_button(self.audit_empty_file_btn)
+        self.audit_content_stack.addWidget(self.audit_empty_state)
+
+        # Report container
+        report_view = QWidget()
+        report_view.setObjectName("pageContainer")
+        rv_layout = QVBoxLayout(report_view)
+        rv_layout.setContentsMargins(0, 0, 0, 0)
+        rv_layout.setSpacing(12)
+
+        # Verdict Banner
+        self.verdict_banner = QFrame()
+        self.verdict_banner.setObjectName("verdictBanner")
+        vb_layout = QHBoxLayout(self.verdict_banner)
+        vb_layout.setContentsMargins(16, 12, 16, 12)
+        vb_layout.setSpacing(12)
+
+        self.verdict_icon_lbl = QLabel()
+        self.verdict_icon_lbl.setFixedSize(28, 28)
+
+        vb_text = QVBoxLayout()
+        vb_text.setContentsMargins(0, 0, 0, 0)
+        vb_text.setSpacing(2)
+        self.verdict_label = QLabel("VERDICT: —")
+        vfont = QFont()
+        vfont.setPointSize(12)
+        vfont.setWeight(QFont.Bold)
+        self.verdict_label.setFont(vfont)
+
+        self.meta_label = QLabel("Ready")
+        self.meta_label.setObjectName("mutedLabel")
+        vb_text.addWidget(self.verdict_label)
+        vb_text.addWidget(self.meta_label)
+
+        self.re_audit_btn = QPushButton("Re-Audit")
+        self.re_audit_btn.setCursor(Qt.PointingHandCursor)
+        self.re_audit_btn.clicked.connect(self._start_standalone_audit)
+
+        vb_layout.addWidget(self.verdict_icon_lbl)
+        vb_layout.addLayout(vb_text, 1)
+        vb_layout.addWidget(self.re_audit_btn)
+        rv_layout.addWidget(self.verdict_banner)
+
+        # 4-layer tiles strip
+        self.security_layers_bar = SecurityLayersBar()
+        rv_layout.addWidget(self.security_layers_bar)
+
+        # Findings Filter Row
+        af_row = QHBoxLayout()
+        af_row.setSpacing(12)
+        self.audit_filter_chips = FilterChipBar()
+        self.audit_filter_chips.set_items([
+            ("all", "All"),
+            ("CRITICAL", "Critical"),
+            ("WARNING", "Warning"),
+            ("PASS", "Pass"),
+            ("INFO", "Info"),
+        ])
+        self.audit_filter_chips.filter_changed.connect(lambda _k: self._render_findings_table())
+
+        self.audit_filter_input = QLineEdit()
+        self.audit_filter_input.setPlaceholderText("Filter findings...")
+        self.audit_filter_input.setClearButtonEnabled(True)
+        self.audit_filter_input.setMinimumWidth(220)
+        self.audit_filter_input.setMaximumWidth(280)
+        self.audit_filter_input.textChanged.connect(self._render_findings_table)
+
+        af_row.addWidget(self.audit_filter_chips, 1)
+        af_row.addWidget(self.audit_filter_input)
+        rv_layout.addLayout(af_row)
+
+        # Findings Table
+        self.findings_table = QTableWidget(0, 4)
+        self.findings_table.setHorizontalHeaderLabels(["Severity", "Category", "Finding", "File"])
+        self.findings_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.findings_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.findings_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.findings_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Interactive)
+        self.findings_table.setColumnWidth(3, 210)
+        self.findings_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.findings_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.findings_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.findings_table.setAlternatingRowColors(True)
+        self.findings_table.setShowGrid(False)
+        self.findings_table.verticalHeader().setVisible(False)
+        self.findings_table.verticalHeader().setDefaultSectionSize(40)
+        self.findings_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.findings_table.customContextMenuRequested.connect(self._show_findings_context_menu)
+
+        self.audit_badge_delegate = StatusBadgeDelegate(self.findings_table)
+        self.findings_table.setItemDelegateForColumn(0, self.audit_badge_delegate)
+        rv_layout.addWidget(self.findings_table, 1)
+
+        # Post-Audit Action Row
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        self.clean_junk_btn = QPushButton("Clean Junk Files")
+        self.clean_junk_btn.setCursor(Qt.PointingHandCursor)
+        self.clean_junk_btn.clicked.connect(self._delete_junk_files)
+
+        self.approve_move_btn = QPushButton("Approve && Move to Clean Library")
+        self.approve_move_btn.setObjectName("successBtn")
+        self.approve_move_btn.setCursor(Qt.PointingHandCursor)
+        self.approve_move_btn.clicked.connect(self._approve_and_move)
+
+        self.nuke_btn = QPushButton("Delete Target")
+        self.nuke_btn.setObjectName("dangerBtn")
+        self.nuke_btn.setCursor(Qt.PointingHandCursor)
+        self.nuke_btn.clicked.connect(self._delete_audited_target)
+
+        act_row.addWidget(self.clean_junk_btn)
+        act_row.addWidget(self.approve_move_btn)
+        act_row.addStretch(1)
+        act_row.addWidget(self.nuke_btn)
+        rv_layout.addLayout(act_row)
+
+        self.audit_content_stack.addWidget(report_view)
+        layout.addWidget(self.audit_content_stack, 1)
+
+        self.audit_status = QLabel("Ready to audit any folder or game file.")
+        self.audit_status.setObjectName("mutedLabel")
+        layout.addWidget(self.audit_status)
+
+        self.pages.addWidget(page)
+
+    # ------------------------------------------------------------------
+    # Page 2: Vault & Quarantine
+    # ------------------------------------------------------------------
+    def _build_vault_page(self) -> None:
+        page = QWidget()
+        page.setObjectName("pageContainer")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+
+        header_row, _ = self._make_page_header(
+            "Vault & Quarantine",
+            "Inspect staged Quarantine downloads before approval and browse verified titles in your Clean Library.",
+        )
+        self.refresh_vault_btn = QPushButton("Refresh")
+        self.refresh_vault_btn.setCursor(Qt.PointingHandCursor)
+        self.refresh_vault_btn.clicked.connect(lambda: self._refresh_vault_view(silent=False))
+        header_row.addWidget(self.refresh_vault_btn, 0, Qt.AlignBottom)
+        layout.addLayout(header_row)
+
+        # Two summary strip cards
+        stats_row = QHBoxLayout()
+        stats_row.setSpacing(12)
+
+        quar_card = QFrame()
+        quar_card.setObjectName("summaryCard")
+        ql = QHBoxLayout(quar_card)
+        ql.setContentsMargins(16, 14, 16, 14)
+        q_col = QVBoxLayout()
+        q_col.setSpacing(2)
+        q_lbl = QLabel("Quarantine Staging")
+        q_lbl.setObjectName("mutedLabel")
+        self.vault_quar_stat = QLabel("0 items")
+        self.vault_quar_stat.setObjectName("statValue")
+        self.vault_quar_sub = QLabel("0 B staged for inspection")
+        self.vault_quar_sub.setObjectName("subtleLabel")
+        q_col.addWidget(q_lbl)
+        q_col.addWidget(self.vault_quar_stat)
+        q_col.addWidget(self.vault_quar_sub)
+        self.vault_open_quar_btn = QPushButton("Open Folder")
+        self.vault_open_quar_btn.setCursor(Qt.PointingHandCursor)
+        self.vault_open_quar_btn.clicked.connect(self._open_quarantine_folder)
+        ql.addLayout(q_col, 1)
+        ql.addWidget(self.vault_open_quar_btn, 0, Qt.AlignVCenter)
+
+        lib_card = QFrame()
+        lib_card.setObjectName("summaryCard")
+        ll = QHBoxLayout(lib_card)
+        ll.setContentsMargins(16, 14, 16, 14)
+        l_col = QVBoxLayout()
+        l_col.setSpacing(2)
+        l_lbl = QLabel("Clean Game Library")
+        l_lbl.setObjectName("mutedLabel")
+        self.vault_lib_stat = QLabel("0 games")
+        self.vault_lib_stat.setObjectName("statValue")
+        self.vault_lib_sub = QLabel("0 systems · 0 B total")
+        self.vault_lib_sub.setObjectName("subtleLabel")
+        l_col.addWidget(l_lbl)
+        l_col.addWidget(self.vault_lib_stat)
+        l_col.addWidget(self.vault_lib_sub)
+        self.vault_open_lib_btn = QPushButton("Open Folder")
+        self.vault_open_lib_btn.setCursor(Qt.PointingHandCursor)
+        self.vault_open_lib_btn.clicked.connect(self._open_library_folder)
+        ll.addLayout(l_col, 1)
+        ll.addWidget(self.vault_open_lib_btn, 0, Qt.AlignVCenter)
+
+        stats_row.addWidget(quar_card, 1)
+        stats_row.addWidget(lib_card, 1)
+        layout.addLayout(stats_row)
+
+        # Switcher & Search
+        sw_row = QHBoxLayout()
+        sw_row.setSpacing(12)
+        self.vault_switch_chips = FilterChipBar()
+        self.vault_switch_chips.set_items([
+            ("quarantine", "Quarantine Staging"),
+            ("library", "Clean Library"),
+        ])
+        self.vault_switch_chips.filter_changed.connect(lambda _k: self._render_vault_table())
+
+        self.vault_filter_input = QLineEdit()
+        self.vault_filter_input.setPlaceholderText("Filter vault...")
+        self.vault_filter_input.setClearButtonEnabled(True)
+        self.vault_filter_input.setMinimumWidth(220)
+        self.vault_filter_input.setMaximumWidth(280)
+        self.vault_filter_input.textChanged.connect(self._render_vault_table)
+
+        sw_row.addWidget(self.vault_switch_chips, 1)
+        sw_row.addWidget(self.vault_filter_input)
+        layout.addLayout(sw_row)
+
+        # Stack: Empty vs Vault Table
+        self.vault_content_stack = QStackedWidget()
+        self.vault_empty_state = EmptyStateWidget(
+            "hard_drive",
+            "Quarantine Staging is Empty",
+            "Downloads fetched via Scout & Download appear here first for automated inspection before moving to your Clean Library.",
+        )
+
+        self.vault_table = QTableWidget(0, 5)
+        self.vault_table.setHorizontalHeaderLabels(["Item Name", "Location / System", "Files", "Size", "Modified"])
+        self.vault_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in range(1, 5):
+            self.vault_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.vault_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.vault_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.vault_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.vault_table.setAlternatingRowColors(True)
+        self.vault_table.setShowGrid(False)
+        self.vault_table.verticalHeader().setVisible(False)
+        self.vault_table.verticalHeader().setDefaultSectionSize(40)
+        self._setup_click_sorting(self.vault_table)
+        self.vault_table.cellDoubleClicked.connect(self._on_vault_double_click)
+        self.vault_table.itemSelectionChanged.connect(self._update_vault_action_states)
+
+        self.vault_content_stack.addWidget(self.vault_empty_state)
+        self.vault_content_stack.addWidget(self.vault_table)
+        layout.addWidget(self.vault_content_stack, 1)
+
+        # Action Row
+        v_actions = QHBoxLayout()
+        v_actions.setSpacing(8)
+        self.vault_audit_btn = QPushButton("Audit Selected")
+        self.vault_audit_btn.setObjectName("primaryBtn")
+        self.vault_audit_btn.setCursor(Qt.PointingHandCursor)
+        self.vault_audit_btn.clicked.connect(self._audit_selected_vault_item)
+
+        self.vault_open_btn = QPushButton("Open in Explorer")
+        self.vault_open_btn.setCursor(Qt.PointingHandCursor)
+        self.vault_open_btn.clicked.connect(self._open_selected_vault_item)
+
+        self.vault_delete_btn = QPushButton("Delete Selected")
+        self.vault_delete_btn.setObjectName("dangerBtn")
+        self.vault_delete_btn.setCursor(Qt.PointingHandCursor)
+        self.vault_delete_btn.clicked.connect(self._delete_selected_vault_item)
+
+        v_actions.addWidget(self.vault_audit_btn)
+        v_actions.addWidget(self.vault_open_btn)
+        v_actions.addStretch(1)
+        v_actions.addWidget(self.vault_delete_btn)
+        layout.addLayout(v_actions)
+
+        self.pages.addWidget(page)
+
+    # ------------------------------------------------------------------
+    # Page 3: Settings
+    # ------------------------------------------------------------------
+    def _build_settings_page(self) -> None:
+        page = QWidget()
+        page.setObjectName("pageContainer")
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(24, 22, 24, 20)
+        outer.setSpacing(14)
+
+        header_row, _ = self._make_page_header(
+            "Settings",
+            "Customize theme appearance, library locations, security scanning behavior, and diagnostics.",
+        )
+        outer.addLayout(header_row)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+
+        scroll_widget = QWidget()
+        scroll_widget.setObjectName("scrollContent")
+        sw_layout = QVBoxLayout(scroll_widget)
+        sw_layout.setContentsMargins(0, 0, 8, 8)
+        sw_layout.setSpacing(10)
+
+        # Section 1: Appearance
+        app_sec = QFrame()
+        app_sec.setObjectName("settingSection")
+        app_sec.setMaximumWidth(860)
+        al = QVBoxLayout(app_sec)
+        al.setContentsMargins(16, 12, 16, 12)
+        al.setSpacing(8)
+        a_title = QLabel("Appearance")
+        a_title.setObjectName("sectionTitle")
+        a_sub = QLabel("Sync automatically with Windows dark/light mode or lock to a preferred workspace palette.")
+        a_sub.setObjectName("mutedLabel")
+        al.addWidget(a_title)
+        al.addWidget(a_sub)
+
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(8)
+        self.settings_theme_buttons: dict[str, QPushButton] = {}
+        for mode, label in (
+            ("system", "System Auto"),
+            ("dark", "Obsidian Dark"),
+            ("light", "Daylight Light"),
+        ):
+            tbtn = QPushButton(f"  {label}")
+            tbtn.setObjectName("chipBtn")
+            tbtn.setMinimumHeight(34)
+            tbtn.setCursor(Qt.PointingHandCursor)
+            tbtn.clicked.connect(lambda _=False, m=mode: self.apply_theme(m, save=True))
+            self.settings_theme_buttons[mode] = tbtn
+            theme_row.addWidget(tbtn)
+        theme_row.addStretch(1)
+        al.addLayout(theme_row)
+        sw_layout.addWidget(app_sec)
+
+        # Section 2: Storage Paths
+        path_sec = QFrame()
+        path_sec.setObjectName("settingSection")
+        path_sec.setMaximumWidth(860)
+        pl = QVBoxLayout(path_sec)
+        pl.setContentsMargins(16, 12, 16, 12)
+        pl.setSpacing(7)
+        p_title = QLabel("Storage Folders")
+        p_title.setObjectName("sectionTitle")
+        pl.addWidget(p_title)
+
+        lib_lbl = QLabel("Clean Game Library Folder")
+        lib_lbl.setObjectName("mutedLabel")
+        self.lib_dir_input = QLineEdit(self.config["library_dir"])
+        lib_row = QHBoxLayout()
+        lib_row.setSpacing(8)
+        self.lib_browse_btn = QPushButton("Browse...")
+        self.lib_browse_btn.setCursor(Qt.PointingHandCursor)
+        self.lib_browse_btn.clicked.connect(lambda: self._browse_dir_into(self.lib_dir_input, "Select Clean Game Library Folder"))
+        self.lib_open_btn = QPushButton("Open")
+        self.lib_open_btn.setCursor(Qt.PointingHandCursor)
+        self.lib_open_btn.clicked.connect(self._open_library_folder)
+        lib_row.addWidget(self.lib_dir_input, 1)
+        lib_row.addWidget(self.lib_browse_btn)
+        lib_row.addWidget(self.lib_open_btn)
+
+        quar_lbl = QLabel("Quarantine Staging Folder (downloads land here first before auditing)")
+        quar_lbl.setObjectName("mutedLabel")
+        self.quar_dir_input = QLineEdit(self.config["quarantine_dir"])
+        quar_row = QHBoxLayout()
+        quar_row.setSpacing(8)
+        self.quar_browse_btn = QPushButton("Browse...")
+        self.quar_browse_btn.setCursor(Qt.PointingHandCursor)
+        self.quar_browse_btn.clicked.connect(lambda: self._browse_dir_into(self.quar_dir_input, "Select Quarantine Staging Folder"))
+        self.quar_open_btn = QPushButton("Open")
+        self.quar_open_btn.setCursor(Qt.PointingHandCursor)
+        self.quar_open_btn.clicked.connect(self._open_quarantine_folder)
+        quar_row.addWidget(self.quar_dir_input, 1)
+        quar_row.addWidget(self.quar_browse_btn)
+        quar_row.addWidget(self.quar_open_btn)
+
+        pl.addWidget(lib_lbl)
+        pl.addLayout(lib_row)
+        pl.addSpacing(2)
+        pl.addWidget(quar_lbl)
+        pl.addLayout(quar_row)
+        sw_layout.addWidget(path_sec)
+
+        # Section 3: Security & Extraction
+        sec_sec = QFrame()
+        sec_sec.setObjectName("settingSection")
+        sec_sec.setMaximumWidth(860)
+        sl = QVBoxLayout(sec_sec)
+        sl.setContentsMargins(16, 12, 16, 12)
+        sl.setSpacing(7)
+        s_title = QLabel("Security Engine & Notifications")
+        s_title.setObjectName("sectionTitle")
+        sl.addWidget(s_title)
+
+        self.defender_chk = QCheckBox("Run Windows Defender CLI scan (MpCmdRun.exe) on every audit")
+        self.defender_chk.setChecked(bool(self.config["run_defender"]))
+
+        self.extract_chk = QCheckBox("Automatically extract .zip / .7z / .rar inside Quarantine before auditing")
+        self.extract_chk.setChecked(bool(self.config["auto_extract"]))
+
+        self.notify_chk = QCheckBox("Show Windows desktop notification when download && audit finishes")
+        self.notify_chk.setChecked(bool(self.config.get("desktop_notifications", True)))
+
+        vt_lbl = QLabel("VirusTotal v3 API Key (optional — hash-only SHA-256 lookups, never uploads files)")
+        vt_lbl.setObjectName("mutedLabel")
+        vt_row = QHBoxLayout()
+        vt_row.setSpacing(8)
+        self.vt_key_input = QLineEdit(self.config["vt_api_key"])
+        self.vt_key_input.setEchoMode(QLineEdit.Password)
+        self.vt_key_input.setPlaceholderText("Enter optional VirusTotal API key...")
+        self.vt_eye_btn = QPushButton()
+        self.vt_eye_btn.setObjectName("iconBtn")
+        self.vt_eye_btn.setToolTip("Show / hide API key")
+        self.vt_eye_btn.setCursor(Qt.PointingHandCursor)
+        self.vt_eye_btn.clicked.connect(self._toggle_vt_visibility)
+        vt_row.addWidget(self.vt_key_input, 1)
+        vt_row.addWidget(self.vt_eye_btn)
+
+        save_row = QHBoxLayout()
+        self.save_settings_btn = QPushButton("Save Settings")
+        self.save_settings_btn.setObjectName("primaryBtn")
+        self.save_settings_btn.setCursor(Qt.PointingHandCursor)
+        self.save_settings_btn.clicked.connect(self._save_config)
+        save_row.addWidget(self.save_settings_btn)
+        save_row.addStretch(1)
+
+        sl.addWidget(self.defender_chk)
+        sl.addWidget(self.extract_chk)
+        sl.addWidget(self.notify_chk)
+        sl.addSpacing(2)
+        sl.addWidget(vt_lbl)
+        sl.addLayout(vt_row)
+        sl.addSpacing(4)
+        sl.addLayout(save_row)
+        sw_layout.addWidget(sec_sec)
+
+        # Section 4: Runtime & Tools Diagnostics
+        diag_sec = QFrame()
+        diag_sec.setObjectName("settingSection")
+        diag_sec.setMaximumWidth(860)
+        dl = QVBoxLayout(diag_sec)
+        dl.setContentsMargins(16, 12, 16, 12)
+        dl.setSpacing(7)
+        d_title = QLabel("Runtime & Tools Diagnostics")
+        d_title.setObjectName("sectionTitle")
+        dl.addWidget(d_title)
+
+        self.diag_grid = QGridLayout()
+        self.diag_grid.setHorizontalSpacing(18)
+        self.diag_grid.setVerticalSpacing(4)
+        self.diag_values: dict[str, QLabel] = {}
+        diag_fields = [
+            ("mode", "Run Mode"),
+            ("runtime", "Python / PySide6"),
+            ("config", "Config Path"),
+            ("logs", "Logs Folder"),
+            ("defender", "Windows Defender CLI"),
+            ("sevenzip", "7-Zip CLI"),
+        ]
+        for row_idx, (key, title_txt) in enumerate(diag_fields):
+            k_lbl = QLabel(f"{title_txt}:")
+            k_lbl.setObjectName("mutedLabel")
+            v_lbl = QLabel("—")
+            v_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            v_lbl.setWordWrap(True)
+            self.diag_grid.addWidget(k_lbl, row_idx, 0, Qt.AlignTop)
+            self.diag_grid.addWidget(v_lbl, row_idx, 1)
+            self.diag_values[key] = v_lbl
+        self.diag_grid.setColumnStretch(1, 1)
+        dl.addLayout(self.diag_grid)
+
+        d_btns = QHBoxLayout()
+        d_btns.setSpacing(8)
+        self.refresh_tools_btn = QPushButton("Refresh Tool Detection")
+        self.refresh_tools_btn.setCursor(Qt.PointingHandCursor)
+        self.refresh_tools_btn.clicked.connect(lambda: self._refresh_runtime_status_card(notify=True))
+        self.open_logs_btn = QPushButton("Open Logs Folder")
+        self.open_logs_btn.setCursor(Qt.PointingHandCursor)
+        self.open_logs_btn.clicked.connect(self._open_logs_folder)
+        d_btns.addWidget(self.refresh_tools_btn)
+        d_btns.addWidget(self.open_logs_btn)
+        d_btns.addStretch(1)
+        dl.addLayout(d_btns)
+        sw_layout.addWidget(diag_sec)
+        sw_layout.addStretch(1)
+
+        scroll.setWidget(scroll_widget)
+        outer.addWidget(scroll, 1)
+        self.pages.addWidget(page)
+
+    def _toggle_vt_visibility(self) -> None:
+        self._vt_revealed = not self._vt_revealed
+        self.vt_key_input.setEchoMode(QLineEdit.Normal if self._vt_revealed else QLineEdit.Password)
+        self.vt_eye_btn.setIcon(get_icon("eye_off" if self._vt_revealed else "eye", self._palette.text_secondary, 16))
+
+    def _refresh_runtime_status_card(self, notify: bool = False) -> None:
+        mode = "Portable (data/)" if is_portable_mode() else "Installed (AppData)"
+        defender_path = GameSecurityAuditor.find_mpcmdrun()
+        seven_zip_path = find_7z_executable()
+        defender_str = str(defender_path) if defender_path else "Not found (built-in heuristics & PE checks active)"
+        seven_zip_str = str(seven_zip_path) if seven_zip_path else "Not found (.zip built-in; install 7-Zip for .7z/.rar)"
+
+        self.diag_values["mode"].setText(mode)
+        self.diag_values["runtime"].setText(f"Python {platform.python_version()} ({platform.architecture()[0]}) · PySide6 {PySide6.__version__}")
+        self.diag_values["config"].setText(str(self.config_path))
+        self.diag_values["logs"].setText(str(get_log_dir()))
+        self.diag_values["defender"].setText(defender_str)
+        self.diag_values["sevenzip"].setText(seven_zip_str)
+
+        self.nav_rail.set_defender_ready(defender_path is not None)
+        if notify:
+            self.toast.show_toast("Tool detection refreshed", tone="info")
+
+    # ------------------------------------------------------------------
+    # Menu & Utility Handlers
+    # ------------------------------------------------------------------
+    def _load_audit_target(self, target_path: str) -> None:
+        self._switch_page(1)
+        self.audit_path_input.setText(target_path)
+        self.audit_path_input.setCursorPosition(0)
+        self.audit_path_input.setToolTip(target_path)
+        guess = detect_system_from_text(target_path)
+        if guess:
+            idx = self.audit_system_combo.findData(guess)
+            if idx >= 0:
+                self.audit_system_combo.setCurrentIndex(idx)
+        self.audit_status.setText(f"Loaded target for audit: {target_path}")
+        self.toast.show_toast(f"Loaded '{Path(target_path).name}' — click Run Full Audit", tone="info")
+
+    def _menu_open_folder(self) -> None:
+        self._switch_page(1)
+        self._browse_audit_folder()
+
+    def _menu_open_file(self) -> None:
+        self._switch_page(1)
+        self._browse_audit_file()
+
+    def _browse_dir_into(self, target_input: QLineEdit, title: str) -> None:
+        start_dir = target_input.text().strip() or str(Path.home())
+        path = QFileDialog.getExistingDirectory(self, title, start_dir)
+        if path:
+            target_input.setText(path)
+
+    def _open_local_dir(self, path: Path) -> None:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def _open_library_folder(self) -> None:
+        self._open_local_dir(Path(self.lib_dir_input.text().strip()))
+
+    def _open_quarantine_folder(self) -> None:
+        self._open_local_dir(Path(self.quar_dir_input.text().strip()))
+
+    def _open_logs_folder(self) -> None:
+        self._open_local_dir(get_log_dir())
+
+    def _show_tools_status(self) -> None:
+        self._refresh_runtime_status_card()
+        defender_path = GameSecurityAuditor.find_mpcmdrun()
+        seven_zip_path = find_7z_executable()
+        msg = (
+            f"Windows Defender CLI (MpCmdRun.exe):\n  {defender_path or 'Not found'}\n\n"
+            f"7-Zip CLI (7z.exe):\n  {seven_zip_path or 'Not found (.zip built-in; install 7-Zip for .7z/.rar)'}"
+        )
+        QMessageBox.information(self, "Security Tools Status", msg)
+
+    def _show_shortcuts_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Keyboard Shortcuts")
+        dlg.setMinimumWidth(420)
+        root = QVBoxLayout(dlg)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
+
+        title = QLabel("Keyboard Shortcuts")
+        title.setObjectName("sectionTitle")
+        root.addWidget(title)
+
+        card = QFrame()
+        card.setObjectName("panel")
+        grid = QGridLayout(card)
+        grid.setContentsMargins(16, 14, 16, 14)
+        grid.setHorizontalSpacing(24)
+        grid.setVerticalSpacing(8)
+        shortcuts = [
+            ("Ctrl + 1 / 2 / 3 / 4", "Switch between Scout, Auditor, Vault, Settings"),
+            ("Ctrl + L", "Jump to Scout & focus URL input"),
+            ("Ctrl + F", "Focus search/filter bar on current view"),
+            ("Ctrl + O", "Open folder in Security Auditor"),
+            ("Ctrl + Shift + O", "Open single file in Security Auditor"),
+            ("Ctrl + E", "Export last Security Audit report"),
+            ("F5", "Refresh Vault & Quarantine listing"),
+            ("Ctrl + ,", "Open Settings"),
+            ("Ctrl + Q", "Exit application"),
+        ]
+        for r, (keys, desc) in enumerate(shortcuts):
+            kl = QLabel(keys)
+            kf = QFont()
+            kf.setWeight(QFont.DemiBold)
+            kl.setFont(kf)
+            dl = QLabel(desc)
+            dl.setObjectName("mutedLabel")
+            grid.addWidget(kl, r, 0)
+            grid.addWidget(dl, r, 1)
+        root.addWidget(card)
+
+        close_btn = QPushButton("Close")
+        close_btn.setObjectName("primaryBtn")
+        close_btn.clicked.connect(dlg.accept)
+        root.addWidget(close_btn, 0, Qt.AlignRight)
+        dlg.exec()
+
+    def _open_changelog(self) -> None:
+        for cand in (get_app_root() / "changelog.html", APP_DIR.parent / "changelog.html"):
+            if cand.exists():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(cand)))
+                return
+        self.toast.show_toast("Bundled changelog.html was not found", tone="warning")
+
+    def _show_about_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"About {APP_NAME}")
+        dlg.setMinimumWidth(470)
+        if not self._app_icon.isNull():
+            dlg.setWindowIcon(self._app_icon)
+
+        root_layout = QVBoxLayout(dlg)
+        root_layout.setContentsMargins(20, 18, 20, 18)
+        root_layout.setSpacing(14)
+
+        header_row = QHBoxLayout()
+        header_row.setSpacing(14)
+        icon_lbl = QLabel()
+        icon_path = get_assets_dir() / "icon_64.png"
+        if icon_path.exists():
+            icon_lbl.setPixmap(QPixmap(str(icon_path)).scaled(56, 56, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        elif not self._app_icon.isNull():
+            icon_lbl.setPixmap(self._app_icon.pixmap(56, 56))
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
+        title_lbl = QLabel(f"{APP_NAME} v{APP_VERSION}")
+        tfont = QFont()
+        tfont.setPointSize(14)
+        tfont.setWeight(QFont.Bold)
+        title_lbl.setFont(tfont)
+        sub_lbl = QLabel("Universal Game Scraper, Quarantine Downloader & Security Auditor")
+        sub_lbl.setObjectName("mutedLabel")
+        title_col.addWidget(title_lbl)
+        title_col.addWidget(sub_lbl)
+
+        header_row.addWidget(icon_lbl)
+        header_row.addLayout(title_col, 1)
+        root_layout.addLayout(header_row)
+
+        mode = "Portable" if is_portable_mode() else "Installed"
+        info_card = QFrame()
+        info_card.setObjectName("panel")
+        info_layout = QVBoxLayout(info_card)
+        info_layout.setContentsMargins(14, 12, 14, 12)
+        details = QLabel(
+            f"Run Mode: {mode}\n"
+            f"Python: {platform.python_version()} ({platform.architecture()[0]})\n"
+            f"PySide6: {PySide6.__version__}\n"
+            f"Theme: {self._palette.name.title()} ({self._theme_mode})\n"
+            f"Config: {self.config_path}\n"
+            f"Logs: {get_log_dir()}"
+        )
+        details.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        details.setWordWrap(True)
+        info_layout.addWidget(details)
+        root_layout.addWidget(info_card)
+
+        close_btn = QPushButton("Close")
+        close_btn.setObjectName("primaryBtn")
+        close_btn.clicked.connect(dlg.accept)
+        root_layout.addWidget(close_btn, 0, Qt.AlignRight)
+
+        dlg.exec()
+
+    # ------------------------------------------------------------------
+    # Scrape Handlers
+    # ------------------------------------------------------------------
+    def _paste_url_from_clipboard(self) -> None:
+        clip = QApplication.clipboard().text().strip()
+        if not clip:
+            self.toast.show_toast("Clipboard is empty", tone="warning")
+            return
+        self.url_input.setText(clip)
+        self.url_input.setFocus()
+
+    def _paste_and_scrape(self) -> None:
+        clip = QApplication.clipboard().text().strip()
+        if clip:
+            self.url_input.setText(clip)
+            self._start_scrape()
+        else:
+            self.url_input.setFocus()
+            self.toast.show_toast("Copy a URL to your clipboard or type one above", tone="info")
+
+    def _show_recent_urls_menu(self) -> None:
+        urls = list(self.config.get("recent_urls") or [])
+        menu = QMenu(self)
+        if not urls:
+            empty_act = QAction("No recent URLs yet", self)
+            empty_act.setEnabled(False)
+            menu.addAction(empty_act)
+        else:
+            for u in urls:
+                label = u if len(u) <= 72 else u[:69] + "..."
+                act = QAction(label, self)
+                act.setToolTip(u)
+                act.triggered.connect(lambda _=False, target=u: self._load_recent_url(target))
+                menu.addAction(act)
+            menu.addSeparator()
+            clr = QAction("Clear Recent History", self)
+            clr.triggered.connect(self._clear_recent_urls)
+            menu.addAction(clr)
+        pos = self.recent_url_btn.mapToGlobal(QPoint(0, self.recent_url_btn.height() + 4))
+        menu.exec(pos)
+
+    def _load_recent_url(self, url: str) -> None:
+        self.url_input.setText(url)
+        self._start_scrape()
+
+    def _clear_recent_urls(self) -> None:
+        self.config["recent_urls"] = []
+        self._write_config_file()
+        self.toast.show_toast("Recent URL history cleared", tone="info")
+
+    def _start_scrape(self) -> None:
+        url = self.url_input.text().strip()
+        if not url:
+            self.toast.show_toast("Enter a URL to scrape first", tone="warning")
+            return
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+            self.url_input.setText(url)
+
+        self._record_recent_url(url)
+        self.scrape_btn.setEnabled(False)
+        self.scrape_status.setText(f"Scraping {url} ...")
+        self.scout_summary_lbl.setText("Scraping...")
+        self.scrape_worker = ScrapeWorker(url)
+        self.scrape_worker.finished_items.connect(self._on_scrape_done)
+        self.scrape_worker.failed.connect(self._on_scrape_failed)
+        self.scrape_worker.start()
+
+    def _on_scrape_done(self, items: list[ScrapedItem]) -> None:
+        self.scrape_btn.setEnabled(True)
+        self.scraped_items = items
+        self.scout_filter_chips.set_current("all")
+        self._render_scrape_table()
+        direct_cnt = sum(1 for i in items if i.direct_supported)
+        self.scrape_status.setText(
+            f"Found {len(items)} link(s) ({direct_cnt} direct-ready). Double-click a row to download or drill into a page."
+        )
+        if not items:
+            self.toast.show_toast("No downloadable links or game pages matched that URL", tone="warning")
+
+    def _on_scrape_failed(self, err: str) -> None:
+        self.scrape_btn.setEnabled(True)
+        self.scrape_status.setText(f"Scrape failed: {err}")
+        self.scout_summary_lbl.setText("Error")
+        QMessageBox.warning(self, "Scrape Error", err)
+
+    def _render_scrape_table(self) -> None:
+        counts = {
+            "all": len(self.scraped_items),
+            "direct": sum(1 for i in self.scraped_items if i.direct_supported),
+            "page": sum(1 for i in self.scraped_items if i.item_type == "game_page"),
+            "browser": sum(1 for i in self.scraped_items if i.item_type != "game_page" and not i.direct_supported),
+        }
+        self.scout_filter_chips.set_counts(counts)
+        self.scout_summary_lbl.setText(
+            f"{counts['all']} links · {counts['direct']} direct" if counts["all"] else "Ready"
+        )
+
+        if not self.scraped_items:
+            self.results_table.setRowCount(0)
+            self.scout_content_stack.setCurrentIndex(0)
+            self._update_scout_action_states()
+            return
+
+        self.scout_content_stack.setCurrentIndex(1)
+        chip = self.scout_filter_chips.current_key()
+        q = self.filter_input.text().strip().lower()
+
+        filtered: list[ScrapedItem] = []
+        for it in self.scraped_items:
+            if chip == "direct" and not it.direct_supported:
+                continue
+            elif chip == "page" and it.item_type != "game_page":
+                continue
+            elif chip == "browser" and (it.item_type == "game_page" or it.direct_supported):
+                continue
+
+            if q and not (
+                q in it.title.lower()
+                or q in it.hoster.lower()
+                or q in it.detected_system.lower()
+                or q in it.file_kind.lower()
+            ):
+                continue
+            filtered.append(it)
+
+        was_sorting = self.results_table.isSortingEnabled()
+        self.results_table.setSortingEnabled(False)
+        self.results_table.setRowCount(len(filtered))
+
+        for r, it in enumerate(filtered):
+            title_item = QTableWidgetItem(it.title)
+            title_item.setData(Qt.UserRole, it)
+            title_item.setToolTip(f"{it.title}\n{it.url}")
+            tfont = QFont()
+            tfont.setWeight(QFont.DemiBold)
+            title_item.setFont(tfont)
+
+            kind_item = QTableWidgetItem(it.file_kind or it.item_type)
+            hoster_item = QTableWidgetItem(it.hoster.upper())
+
+            if it.direct_supported:
+                mode_text, mode_tone = "Direct Download", "success"
+            elif it.item_type == "game_page":
+                mode_text, mode_tone = "Subpage", "accent"
+            else:
+                mode_text, mode_tone = "Browser / Captcha", "warning"
+
+            mode_item = QTableWidgetItem(mode_text)
+            mode_item.setData(Qt.UserRole + 1, mode_tone)
+
+            sys_label = SYSTEM_PROFILES[it.detected_system].name if it.detected_system in SYSTEM_PROFILES else "Auto / Unknown"
+            sys_item = QTableWidgetItem(sys_label)
+            size_item = QTableWidgetItem(it.size_hint or "—")
+
+            self.results_table.setItem(r, 0, title_item)
+            self.results_table.setItem(r, 1, kind_item)
+            self.results_table.setItem(r, 2, hoster_item)
+            self.results_table.setItem(r, 3, mode_item)
+            self.results_table.setItem(r, 4, sys_item)
+            self.results_table.setItem(r, 5, size_item)
+
+        self.results_table.setSortingEnabled(was_sorting)
+        self._update_scout_action_states()
+
+    def _selected_item(self) -> Optional[ScrapedItem]:
+        row = self.results_table.currentRow()
+        if row < 0:
+            return None
+        cell = self.results_table.item(row, 0)
+        return cell.data(Qt.UserRole) if cell else None
+
+    def _update_scout_action_states(self) -> None:
+        item = self._selected_item()
+        busy = bool(self.dl_worker and self.dl_worker.isRunning())
+        has_sel = item is not None
+        self.dl_btn.setEnabled(has_sel and not busy)
+        self.open_page_btn.setEnabled(has_sel and not busy)
+        self.copy_url_btn.setEnabled(has_sel)
+        self.browser_btn.setEnabled(has_sel)
+
+    def _show_scout_context_menu(self, pos: QPoint) -> None:
+        item = self._selected_item()
+        if not item:
+            return
+        menu = QMenu(self)
+        act_dl = QAction("Download to Quarantine & Audit", self)
+        act_dl.triggered.connect(self._start_download_selected)
+        menu.addAction(act_dl)
+
+        act_sub = QAction("Scrape Selected Page", self)
+        act_sub.triggered.connect(self._scrape_selected_subpage)
+        menu.addAction(act_sub)
+
+        menu.addSeparator()
+        act_copy = QAction("Copy URL", self)
+        act_copy.triggered.connect(self._copy_selected_url)
+        menu.addAction(act_copy)
+
+        act_open = QAction("Open in Browser", self)
+        act_open.triggered.connect(self._open_selected_in_browser)
+        menu.addAction(act_open)
+
+        menu.exec(self.results_table.viewport().mapToGlobal(pos))
+
+    def _on_row_double_click(self, _row: int, _col: int) -> None:
+        item = self._selected_item()
+        if not item:
+            return
+        if item.item_type == "game_page":
+            self.url_input.setText(item.url)
+            self._start_scrape()
+        elif item.direct_supported:
+            self._start_download_selected()
+        else:
+            QDesktopServices.openUrl(QUrl(item.url))
+
+    def _scrape_selected_subpage(self) -> None:
+        item = self._selected_item()
+        if not item:
+            return
+        self.url_input.setText(item.url)
+        self._start_scrape()
+
+    def _copy_selected_url(self) -> None:
+        item = self._selected_item()
+        if not item:
+            return
+        QApplication.clipboard().setText(item.url)
+        self.toast.show_toast("Copied link URL to clipboard", tone="info")
+
+    def _open_selected_in_browser(self) -> None:
+        item = self._selected_item()
+        if item:
+            QDesktopServices.openUrl(QUrl(item.url))
+
+    # ------------------------------------------------------------------
+    # Download & Auto-Audit
+    # ------------------------------------------------------------------
+    def _start_download_selected(self) -> None:
+        item = self._selected_item()
+        if not item:
+            self.toast.show_toast("Select a downloadable row first", tone="warning")
+            return
+        if item.item_type == "game_page":
+            self.url_input.setText(item.url)
+            self._start_scrape()
+            return
+        if not item.direct_supported:
+            QMessageBox.information(
+                self,
+                "Browser Verification Needed",
+                f"'{item.hoster}' uses a captcha or countdown timer. Opening it in your browser — "
+                "once downloaded, inspect it in Security Auditor.",
+            )
+            QDesktopServices.openUrl(QUrl(item.url))
+            return
+
+        chosen_sys = self.scrape_system_combo.currentData()
+        if chosen_sys == "auto":
+            chosen_sys = item.detected_system or detect_system_from_text(item.title + " " + item.url) or "switch"
+
+        now = time.monotonic()
+        self._dl_start_time = now
+        self._dl_last_time = now
+        self._dl_last_bytes = 0
+        self._dl_speed_bps = 0.0
+
+        self.download_banner.start(f"Downloading {item.title}")
+        self.dl_worker = DownloadAndAuditWorker(
+            item=item,
+            quarantine_root=Path(self.quar_dir_input.text().strip()),
+            system_id=chosen_sys,
+            vt_api_key=self.vt_key_input.text().strip(),
+            run_defender=self.defender_chk.isChecked(),
+            auto_extract=self.extract_chk.isChecked(),
+        )
+        self.dl_worker.status_changed.connect(self._on_dl_status)
+        self.dl_worker.progress_changed.connect(self._on_dl_progress)
+        self.dl_worker.audit_ready.connect(self._on_dl_and_audit_done)
+        self.dl_worker.failed.connect(self._on_dl_failed)
+        self.dl_worker.start()
+        self._update_scout_action_states()
+
+    def _on_dl_status(self, msg: str) -> None:
+        self.scrape_status.setText(msg)
+        self.download_banner.update_status(msg)
+
+    def _cancel_download(self) -> None:
+        if self.dl_worker:
+            self.dl_worker.cancel()
+            self.download_banner.cancel_btn.setEnabled(False)
+            self.download_banner.update_status("Cancelling download...")
+
+    def _on_dl_progress(self, done: int, total: int) -> None:
+        now = time.monotonic()
+        dt = now - self._dl_last_time
+        if dt >= 0.4:
+            inst_bps = max(0.0, (done - self._dl_last_bytes) / dt)
+            self._dl_speed_bps = inst_bps if self._dl_speed_bps <= 0 else (self._dl_speed_bps * 0.65 + inst_bps * 0.35)
+            self._dl_last_bytes = done
+            self._dl_last_time = now
+
+        speed_txt = f"{self._dl_speed_bps / (1024 * 1024):.1f} MB/s" if self._dl_speed_bps > 0 else "Calculating..."
+        if total > 0:
+            pct = min(100, int((done / total) * 100))
+            eta_txt = ""
+            if self._dl_speed_bps > 1024 and total > done:
+                eta_sec = (total - done) / self._dl_speed_bps
+                eta_txt = f" · ~{_format_duration(eta_sec)} left"
+            metrics = f"{pct}% · {_format_bytes(done)} / {_format_bytes(total)} · {speed_txt}{eta_txt}"
+            self.download_banner.update_progress(pct, metrics, indeterminate=False)
+            self.scrape_status.setText(f"Downloading to Quarantine ({pct}%) — {speed_txt}")
+        else:
+            metrics = f"{_format_bytes(done)} · {speed_txt}"
+            self.download_banner.update_progress(0, metrics, indeterminate=True)
+            self.scrape_status.setText(f"Downloading to Quarantine ({_format_bytes(done)})")
+
+    def _on_dl_and_audit_done(self, report: AuditReport) -> None:
+        self.download_banner.finish()
+        self.scrape_status.setText(f"Download & audit finished: {report.verdict}")
+        self._display_audit_report(report)
+        self._refresh_vault_view(silent=True)
+        self._update_scout_action_states()
+        self._switch_page(1)
+        tone = "success" if report.verdict == "PASS" else ("warning" if report.verdict == "WARN" else "danger")
+        self.toast.show_toast(f"Download & audit complete: {report.verdict}", tone=tone)
+        self._notify_user(
+            f"{APP_NAME} — Audit {report.verdict}",
+            f"{report.target_path.name}: {report.structure_matched or report.verdict}",
+        )
+
+    def _on_dl_failed(self, err: str) -> None:
+        self.download_banner.finish()
+        self.scrape_status.setText(f"Download failed: {err}")
+        self._update_scout_action_states()
+        if "cancel" in err.lower():
+            self.toast.show_toast("Download cancelled", tone="info")
+        else:
+            QMessageBox.warning(self, "Download Error", err)
+
+    # ------------------------------------------------------------------
+    # Standalone Auditor
+    # ------------------------------------------------------------------
+    def _browse_audit_folder(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Select Game Folder to Audit")
+        if path:
+            self._load_audit_target(path)
+
+    def _browse_audit_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Select Game File to Audit")
+        if path:
+            self._load_audit_target(path)
+
+    def _start_standalone_audit(self) -> None:
+        target = self.audit_path_input.text().strip()
+        if not target:
+            self.toast.show_toast("Select or drop a folder/file to audit first", tone="warning")
+            return
+        sys_id = self.audit_system_combo.currentData()
+        self.run_audit_btn.setEnabled(False)
+        self.re_audit_btn.setEnabled(False)
+        self.audit_status.setText("Running multi-layer malware & structure audit...")
+        self.audit_worker = StandaloneAuditWorker(
+            target=Path(target),
+            system_id=sys_id,
+            vt_api_key=self.vt_key_input.text().strip(),
+            run_defender=self.defender_chk.isChecked(),
+        )
+        self.audit_worker.status_changed.connect(self.audit_status.setText)
+        self.audit_worker.audit_ready.connect(self._on_standalone_audit_done)
+        self.audit_worker.failed.connect(self._on_standalone_audit_failed)
+        self.audit_worker.start()
+
+    def _on_standalone_audit_done(self, report: AuditReport) -> None:
+        self.run_audit_btn.setEnabled(True)
+        self.re_audit_btn.setEnabled(True)
+        self._display_audit_report(report)
+        tone = "success" if report.verdict == "PASS" else ("warning" if report.verdict == "WARN" else "danger")
+        self.toast.show_toast(f"Audit complete: {report.verdict}", tone=tone)
+
+    def _on_standalone_audit_failed(self, err: str) -> None:
+        self.run_audit_btn.setEnabled(True)
+        self.re_audit_btn.setEnabled(True)
+        self.audit_status.setText(f"Audit error: {err}")
+        QMessageBox.warning(self, "Audit Error", err)
+
+    def _update_verdict_banner(self, report: AuditReport) -> None:
+        p = self._palette
+        verdict_map = {
+            "PASS": ("pass", "shield_check", p.success, "SAFE TO APPROVE — PASSED ALL SECURITY CHECKS"),
+            "WARN": ("warn", "shield_alert", p.warning, "WARNINGS DETECTED — REVIEW BEFORE APPROVING"),
+            "BLOCK": ("block", "shield_x", p.danger, "BLOCKED — CRITICAL THREATS OR LAYOUT MISMATCH"),
+        }
+        prop, icon_name, fg_col, heading = verdict_map.get(
+            report.verdict, ("pass", "shield", p.text_primary, f"VERDICT: {report.verdict}")
+        )
+        self.verdict_banner.setProperty("verdict", prop)
+        _repolish(self.verdict_banner)
+        self.verdict_icon_lbl.setPixmap(get_pixmap(icon_name, fg_col, 26))
+        self.verdict_label.setText(heading)
+        self.verdict_label.setStyleSheet(f"color: {fg_col}; background: transparent;")
+        sys_name = SYSTEM_PROFILES[report.system_id].name if report.system_id in SYSTEM_PROFILES else report.system_id
+        self.meta_label.setText(
+            f"{report.target_path.name}  ·  {sys_name}  ·  {report.total_files} file(s) ({_format_bytes(report.total_bytes)})"
+        )
+
+    def _display_audit_report(self, report: AuditReport) -> None:
+        self.last_report = report
+        self.audit_path_input.setText(str(report.target_path))
+        self.audit_path_input.setCursorPosition(0)
+        self.audit_path_input.setToolTip(str(report.target_path))
+        idx = self.audit_system_combo.findData(report.system_id)
+        if idx >= 0:
+            self.audit_system_combo.setCurrentIndex(idx)
+
+        self.audit_content_stack.setCurrentIndex(1)
+        self._update_verdict_banner(report)
+        self.security_layers_bar.update_from_report(report, self._palette)
+        self.audit_filter_chips.set_current("all")
+        self._render_findings_table()
+        self._update_auditor_action_states()
+        self.audit_status.setText(f"Audit complete for {report.target_path}")
+
+    def _render_findings_table(self) -> None:
+        if not self.last_report:
+            self.findings_table.setRowCount(0)
+            return
+
+        findings = self.last_report.findings
+        counts = {
+            "all": len(findings),
+            "CRITICAL": sum(1 for f in findings if f.severity == "CRITICAL"),
+            "WARNING": sum(1 for f in findings if f.severity == "WARNING"),
+            "PASS": sum(1 for f in findings if f.severity == "PASS"),
+            "INFO": sum(1 for f in findings if f.severity == "INFO"),
+        }
+        self.audit_filter_chips.set_counts(counts)
+
+        sev_filter = self.audit_filter_chips.current_key()
+        q = self.audit_filter_input.text().strip().lower()
+        filtered = [
+            f for f in findings
+            if (sev_filter == "all" or f.severity == sev_filter)
+            and (not q or q in f.message.lower() or q in f.category.lower() or q in f.file_path.lower())
+        ]
+
+        tone_map = {
+            "CRITICAL": "danger",
+            "WARNING": "warning",
+            "PASS": "success",
+            "INFO": "muted",
+        }
+        self.findings_table.setRowCount(len(filtered))
+        for r, f in enumerate(filtered):
+            s_item = QTableWidgetItem(f.severity)
+            s_item.setData(Qt.UserRole + 1, tone_map.get(f.severity, "muted"))
+            s_item.setData(Qt.UserRole, f)
+
+            cat_item = QTableWidgetItem(f.category)
+            msg_item = QTableWidgetItem(f.message)
+            msg_item.setToolTip(f.message)
+
+            file_item = QTableWidgetItem(f.file_path or "—")
+            if f.file_path:
+                file_item.setToolTip(f.file_path)
+
+            self.findings_table.setItem(r, 0, s_item)
+            self.findings_table.setItem(r, 1, cat_item)
+            self.findings_table.setItem(r, 2, msg_item)
+            self.findings_table.setItem(r, 3, file_item)
+
+    def _update_auditor_action_states(self) -> None:
+        rep = self.last_report
+        has_rep = rep is not None
+        self.export_report_btn.setEnabled(has_rep)
+        self.act_export_report.setEnabled(has_rep)
+        junk_cnt = len(rep.junk_files) if rep else 0
+        self.clean_junk_btn.setText(f"Clean Junk Files ({junk_cnt})" if junk_cnt else "Clean Junk Files")
+        self.clean_junk_btn.setEnabled(has_rep and junk_cnt > 0)
+        self.approve_move_btn.setEnabled(has_rep)
+        self.nuke_btn.setEnabled(has_rep)
+
+    def _show_findings_context_menu(self, pos: QPoint) -> None:
+        row = self.findings_table.currentRow()
+        if row < 0:
+            return
+        msg_item = self.findings_table.item(row, 2)
+        file_item = self.findings_table.item(row, 3)
+        menu = QMenu(self)
+        if msg_item and msg_item.text():
+            act_copy_msg = QAction("Copy Finding Details", self)
+            act_copy_msg.triggered.connect(lambda: self._copy_text_toast(msg_item.text(), "Copied finding text"))
+            menu.addAction(act_copy_msg)
+        if file_item and file_item.text() and file_item.text() != "—":
+            act_copy_file = QAction("Copy File Path", self)
+            act_copy_file.triggered.connect(lambda: self._copy_text_toast(file_item.text(), "Copied file path"))
+            menu.addAction(act_copy_file)
+        if menu.actions():
+            menu.exec(self.findings_table.viewport().mapToGlobal(pos))
+
+    def _copy_text_toast(self, text: str, toast_msg: str) -> None:
+        QApplication.clipboard().setText(text)
+        self.toast.show_toast(toast_msg, tone="info")
+
+    def _export_audit_report(self) -> None:
+        if not self.last_report:
+            return
+        rep = self.last_report
+        default_name = f"{rep.target_path.name}_audit_report.html"
+        out_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export Security Audit Report",
+            str(Path.home() / default_name),
+            "HTML Report (*.html);;JSON Report (*.json)",
+        )
+        if not out_path:
+            return
+        dest = Path(out_path)
+        is_json = dest.suffix.lower() == ".json" or "JSON" in selected_filter
+        if is_json and dest.suffix.lower() != ".json":
+            dest = dest.with_suffix(".json")
+        elif not is_json and dest.suffix.lower() not in (".html", ".htm"):
+            dest = dest.with_suffix(".html")
+
+        try:
+            if is_json:
+                payload = {
+                    "app": APP_NAME,
+                    "version": APP_VERSION,
+                    "exported_at": datetime.now().isoformat(timespec="seconds"),
+                    "target_path": str(rep.target_path),
+                    "system_id": rep.system_id,
+                    "verdict": rep.verdict,
+                    "defender_status": rep.defender_status,
+                    "vt_status": rep.vt_status,
+                    "structure_matched": rep.structure_matched,
+                    "total_files": rep.total_files,
+                    "total_bytes": rep.total_bytes,
+                    "junk_files": [str(p) for p in rep.junk_files],
+                    "findings": [
+                        {
+                            "severity": f.severity,
+                            "category": f.category,
+                            "message": f.message,
+                            "file_path": f.file_path,
+                        }
+                        for f in rep.findings
+                    ],
+                }
+                dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            else:
+                rows_html = "\n".join(
+                    f"<tr><td class='sev-{html.escape(f.severity)}'>{html.escape(f.severity)}</td>"
+                    f"<td>{html.escape(f.category)}</td>"
+                    f"<td>{html.escape(f.message)}</td>"
+                    f"<td><code>{html.escape(f.file_path or '—')}</code></td></tr>"
+                    for f in rep.findings
+                )
+                doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>GameVault Scout Audit Report — {html.escape(rep.target_path.name)}</title>
+<style>
+  body {{ background: #0b0f14; color: #edf2f7; font-family: "Segoe UI", Inter, sans-serif; margin: 0; padding: 36px 24px; }}
+  .wrap {{ max-width: 980px; margin: 0 auto; }}
+  .banner {{ background: #141a23; border: 1px solid #222c3a; border-radius: 10px; padding: 18px 20px; margin-bottom: 18px; }}
+  .verdict {{ font-size: 20px; font-weight: 700; margin-bottom: 6px; }}
+  .v-PASS {{ color: #3fb950; }} .v-WARN {{ color: #e3b341; }} .v-BLOCK {{ color: #f85149; }}
+  .meta {{ color: #94a3b8; font-size: 13px; }}
+  table {{ width: 100%; border-collapse: collapse; background: #141a23; border: 1px solid #222c3a; border-radius: 10px; overflow: hidden; }}
+  th, td {{ text-align: left; padding: 10px 12px; border-bottom: 1px solid #222c3a; font-size: 13px; }}
+  th {{ background: #1a222e; color: #94a3b8; font-weight: 700; }}
+  .sev-CRITICAL {{ color: #f85149; font-weight: 700; }}
+  .sev-WARNING {{ color: #e3b341; font-weight: 700; }}
+  .sev-PASS {{ color: #3fb950; font-weight: 700; }}
+  .sev-INFO {{ color: #94a3b8; font-weight: 700; }}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="banner">
+      <div class="verdict v-{html.escape(rep.verdict)}">VERDICT: {html.escape(rep.verdict)}</div>
+      <div class="meta">Target: <code>{html.escape(str(rep.target_path))}</code> &middot; System: {html.escape(rep.system_id)} &middot; Files: {rep.total_files} ({html.escape(_format_bytes(rep.total_bytes))})</div>
+      <div class="meta">Defender: {html.escape(rep.defender_status)} &middot; Structure: {html.escape(rep.structure_matched)} &middot; VirusTotal: {html.escape(rep.vt_status)}</div>
+    </div>
+    <table>
+      <thead><tr><th>Severity</th><th>Category</th><th>Finding</th><th>File</th></tr></thead>
+      <tbody>{rows_html}</tbody>
+    </table>
+  </div>
+</body>
+</html>
+"""
+                dest.write_text(doc, encoding="utf-8")
+            self.toast.show_toast(f"Report exported to {dest.name}", tone="success")
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
+
+    # ------------------------------------------------------------------
+    # Post-Audit Actions
+    # ------------------------------------------------------------------
+    def _delete_junk_files(self) -> None:
+        if not self.last_report or not self.last_report.junk_files:
+            self.toast.show_toast("No junk files were flagged in the last audit", tone="info")
+            return
+        removed = 0
+        for fp in self.last_report.junk_files:
+            try:
+                if fp.exists():
+                    fp.unlink()
+                    removed += 1
+            except Exception:
+                pass
+        self.toast.show_toast(f"Deleted {removed} junk file(s) — click Re-Audit to refresh", tone="success")
+
+    def _approve_and_move(self) -> None:
+        if not self.last_report:
+            return
+        if self.last_report.verdict == "BLOCK":
+            ans = QMessageBox.warning(
+                self,
+                "Blocked Download!",
+                "This folder has CRITICAL security or structure failures. Move it anyway?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+
+        lib_root = Path(self.lib_dir_input.text().strip()) / self.last_report.system_id
+        lib_root.mkdir(parents=True, exist_ok=True)
+        src = self.last_report.target_path
+        dest = lib_root / src.name
+        if src.resolve() == dest.resolve():
+            self.toast.show_toast("Target is already in your Clean Library", tone="info")
+            return
+
+        if dest.exists():
+            ans = QMessageBox.question(
+                self,
+                "Destination Exists",
+                f"'{dest.name}' already exists in your library:\n{dest}\n\nOverwrite existing destination?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+            try:
+                if dest.is_dir():
+                    shutil.rmtree(dest)
+                else:
+                    dest.unlink()
+            except Exception as exc:
+                QMessageBox.warning(self, "Overwrite Failed", str(exc))
+                return
+
+        try:
+            shutil.move(str(src), str(dest))
+            self.audit_path_input.setText(str(dest))
+            self._refresh_vault_view(silent=True)
+            self.toast.show_toast(f"Moved '{dest.name}' to Clean Library", tone="success")
+        except Exception as exc:
+            QMessageBox.warning(self, "Move Failed", str(exc))
+
+    def _delete_audited_target(self) -> None:
+        if not self.last_report:
+            return
+        src = self.last_report.target_path
+        ans = QMessageBox.question(
+            self,
+            "Delete Folder/File",
+            f"Permanently delete:\n{src}?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        try:
+            if src.is_dir():
+                shutil.rmtree(src)
+            elif src.exists():
+                src.unlink()
+            self.last_report = None
+            self.findings_table.setRowCount(0)
+            self.audit_content_stack.setCurrentIndex(0)
+            self._update_auditor_action_states()
+            self._refresh_vault_view(silent=True)
+            self.toast.show_toast("Deleted quarantined target", tone="info")
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete Failed", str(exc))
+
+    # ------------------------------------------------------------------
+    # Vault & Quarantine Handlers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _inspect_path_stats(entry_path: Path) -> tuple[int, int, float]:
+        try:
+            mtime = entry_path.stat().st_mtime
+            if entry_path.is_file():
+                return 1, entry_path.stat().st_size, mtime
+            count = 0
+            total = 0
+            for f in entry_path.rglob("*"):
+                if f.is_file():
+                    count += 1
+                    try:
+                        total += f.stat().st_size
+                    except OSError:
+                        pass
+            return count, total, mtime
+        except OSError:
+            return 0, 0, 0.0
+
+    def _refresh_vault_view(self, silent: bool = True) -> None:
+        self._vault_demo_mode = False
+        quar_dir = Path(self.quar_dir_input.text().strip())
+        lib_dir = Path(self.lib_dir_input.text().strip())
+
+        q_entries: list[VaultEntry] = []
+        if quar_dir.is_dir():
+            for child in sorted(quar_dir.iterdir(), key=lambda p: p.name.lower()):
+                if child.name.startswith("."):
+                    continue
+                fc, sz, mt = self._inspect_path_stats(child)
+                sys_guess = detect_system_from_text(child.name) or ""
+                q_entries.append(
+                    VaultEntry(
+                        name=child.name,
+                        location_label="Quarantine Staging",
+                        path=child,
+                        file_count=fc,
+                        total_bytes=sz,
+                        modified_ts=mt,
+                        system_id=sys_guess,
+                        kind="quarantine",
+                    )
+                )
+
+        l_entries: list[VaultEntry] = []
+        if lib_dir.is_dir():
+            for sys_dir in sorted(lib_dir.iterdir(), key=lambda p: p.name.lower()):
+                if not sys_dir.is_dir() or sys_dir.name == "_quarantine":
+                    continue
+                if sys_dir.resolve() == quar_dir.resolve():
+                    continue
+                sys_name = SYSTEM_PROFILES[sys_dir.name].name if sys_dir.name in SYSTEM_PROFILES else sys_dir.name
+                for game_item in sorted(sys_dir.iterdir(), key=lambda p: p.name.lower()):
+                    if game_item.name.startswith("."):
+                        continue
+                    fc, sz, mt = self._inspect_path_stats(game_item)
+                    l_entries.append(
+                        VaultEntry(
+                            name=game_item.name,
+                            location_label=sys_name,
+                            path=game_item,
+                            file_count=fc,
+                            total_bytes=sz,
+                            modified_ts=mt,
+                            system_id=sys_dir.name,
+                            kind="library",
+                        )
+                    )
+
+        self._quarantine_entries = q_entries
+        self._library_entries = l_entries
+        self._render_vault_table()
+        if not silent:
+            self.toast.show_toast("Vault & Quarantine refreshed", tone="info")
+
+    def _render_vault_table(self) -> None:
+        q_bytes = sum(e.total_bytes for e in self._quarantine_entries)
+        l_bytes = sum(e.total_bytes for e in self._library_entries)
+        l_systems = len({e.location_label for e in self._library_entries})
+
+        self.vault_quar_stat.setText(f"{len(self._quarantine_entries)} item(s)")
+        self.vault_quar_sub.setText(f"{_format_bytes(q_bytes)} staged for inspection")
+        self.vault_lib_stat.setText(f"{len(self._library_entries)} game(s)")
+        self.vault_lib_sub.setText(f"{l_systems} system(s) · {_format_bytes(l_bytes)} total")
+
+        self.vault_switch_chips.set_counts({
+            "quarantine": len(self._quarantine_entries),
+            "library": len(self._library_entries),
+        })
+        if self._quarantine_entries:
+            self.nav_rail.set_badge(2, str(len(self._quarantine_entries)), tone="warning")
+        else:
+            self.nav_rail.set_badge(2, "", tone="neutral")
+
+        active_kind = self.vault_switch_chips.current_key() or "quarantine"
+        source = self._quarantine_entries if active_kind == "quarantine" else self._library_entries
+
+        if not source:
+            self.vault_table.setRowCount(0)
+            self.vault_content_stack.setCurrentIndex(0)
+            self._update_vault_action_states()
+            return
+
+        self.vault_content_stack.setCurrentIndex(1)
+        q = self.vault_filter_input.text().strip().lower()
+        filtered = [
+            e for e in source
+            if not q or q in e.name.lower() or q in e.location_label.lower()
+        ]
+
+        was_sorting = self.vault_table.isSortingEnabled()
+        self.vault_table.setSortingEnabled(False)
+        self.vault_table.setRowCount(len(filtered))
+
+        for r, e in enumerate(filtered):
+            n_item = QTableWidgetItem(e.name)
+            n_item.setData(Qt.UserRole, e)
+            n_item.setToolTip(str(e.path))
+            nf = QFont()
+            nf.setWeight(QFont.DemiBold)
+            n_item.setFont(nf)
+
+            loc_item = QTableWidgetItem(e.location_label)
+            fc_item = QTableWidgetItem(f"{e.file_count} file(s)")
+            sz_item = QTableWidgetItem(_format_bytes(e.total_bytes))
+            dt_str = datetime.fromtimestamp(e.modified_ts).strftime("%Y-%m-%d %H:%M") if e.modified_ts > 0 else "—"
+            dt_item = QTableWidgetItem(dt_str)
+
+            self.vault_table.setItem(r, 0, n_item)
+            self.vault_table.setItem(r, 1, loc_item)
+            self.vault_table.setItem(r, 2, fc_item)
+            self.vault_table.setItem(r, 3, sz_item)
+            self.vault_table.setItem(r, 4, dt_item)
+
+        self.vault_table.setSortingEnabled(was_sorting)
+        self._update_vault_action_states()
+
+    def _selected_vault_entry(self) -> Optional[VaultEntry]:
+        row = self.vault_table.currentRow()
+        if row < 0:
+            return None
+        cell = self.vault_table.item(row, 0)
+        return cell.data(Qt.UserRole) if cell else None
+
+    def _update_vault_action_states(self) -> None:
+        has_sel = self._selected_vault_entry() is not None
+        self.vault_audit_btn.setEnabled(has_sel)
+        self.vault_open_btn.setEnabled(has_sel)
+        self.vault_delete_btn.setEnabled(has_sel)
+
+    def _on_vault_double_click(self, _row: int, _col: int) -> None:
+        self._audit_selected_vault_item()
+
+    def _audit_selected_vault_item(self) -> None:
+        entry = self._selected_vault_entry()
+        if not entry:
+            return
+        self._load_audit_target(str(entry.path))
+        if entry.system_id:
+            idx = self.audit_system_combo.findData(entry.system_id)
+            if idx >= 0:
+                self.audit_system_combo.setCurrentIndex(idx)
+        self._start_standalone_audit()
+
+    def _open_selected_vault_item(self) -> None:
+        entry = self._selected_vault_entry()
+        if not entry:
+            return
+        target = entry.path if entry.path.is_dir() else entry.path.parent
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _delete_selected_vault_item(self) -> None:
+        entry = self._selected_vault_entry()
+        if not entry:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Delete Vault Item",
+            f"Permanently delete:\n{entry.path}?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        try:
+            if entry.path.is_dir():
+                shutil.rmtree(entry.path)
+            elif entry.path.exists():
+                entry.path.unlink()
+            self._refresh_vault_view(silent=True)
+            self.toast.show_toast(f"Deleted '{entry.name}'", tone="info")
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete Failed", str(exc))
+
+    # ------------------------------------------------------------------
+    # Visual QA Demo Showcase Loader (--screenshot only)
+    # ------------------------------------------------------------------
+    def load_demo_showcase(self) -> None:
+        """Populate representative in-memory UI state for visual QA without touching config or disk."""
+        self.url_input.setText("https://myrient.erista.me/files/No-Intro/Nintendo%20-%20Switch/")
+        self.scraped_items = [
+            ScrapedItem(
+                title="Super Mario Bros. Wonder (USA) (v1.0.1).nsp",
+                url="https://example.invalid/files/SuperMarioWonder.nsp",
+                item_type="direct_file",
+                hoster="direct",
+                direct_supported=True,
+                detected_system="switch",
+                file_kind="Base / File",
+                size_hint="3.42 GB",
+            ),
+            ScrapedItem(
+                title="Mario Kart 8 Deluxe (Update v3.0.3).nsp",
+                url="https://pixeldrain.com/u/DemoUpdate1",
+                item_type="hoster_mirror",
+                hoster="pixeldrain",
+                direct_supported=True,
+                detected_system="switch",
+                file_kind="Update",
+                size_hint="1.18 GB",
+            ),
+            ScrapedItem(
+                title="The Legend of Zelda - Tears of the Kingdom (NSP)",
+                url="https://example.invalid/games/zelda-totk/",
+                item_type="game_page",
+                hoster="page",
+                direct_supported=False,
+                detected_system="switch",
+                file_kind="Game Page",
+                size_hint="—",
+            ),
+            ScrapedItem(
+                title="Metroid Dread - Booster Course Archive.zip",
+                url="https://gofile.io/d/DemoGofile1",
+                item_type="hoster_mirror",
+                hoster="gofile",
+                direct_supported=True,
+                detected_system="switch",
+                file_kind="Archive",
+                size_hint="4.15 GB",
+            ),
+            ScrapedItem(
+                title="Xenoblade Chronicles 3 - DLC Pack (1Fichier Mirror)",
+                url="https://1fichier.com/?demomirror",
+                item_type="hoster_mirror",
+                hoster="1fichier",
+                direct_supported=False,
+                detected_system="switch",
+                file_kind="DLC",
+                size_hint="2.04 GB",
+            ),
+            ScrapedItem(
+                title="Demon's Souls (USA) (PS3).pkg",
+                url="https://archive.org/download/demo/DemonsSouls.pkg",
+                item_type="hoster_mirror",
+                hoster="archive.org",
+                direct_supported=True,
+                detected_system="ps3",
+                file_kind="Base / File",
+                size_hint="7.84 GB",
+            ),
+        ]
+        self._render_scrape_table()
+        if self.results_table.rowCount() > 0:
+            self.results_table.selectRow(0)
+        self.scrape_status.setText("Found 6 link(s) (4 direct-ready). Double-click a row to download or drill into a page.")
+        self.download_banner.start("Downloading Super Mario Bros. Wonder (USA) (v1.0.1).nsp")
+        self.download_banner.update_progress(64, "64% · 2.19 GB / 3.42 GB · 28.4 MB/s · ~44s left", indeterminate=False)
+
+        demo_report = AuditReport(
+            target_path=Path(r"C:\Games\GameVault\_quarantine\Super_Mario_Bros_Wonder"),
+            system_id="switch",
+            verdict="WARN",
+            defender_status="Clean (0 threats)",
+            vt_status="Checked 2 file(s), 0 flagged",
+            structure_matched="Direct Nintendo Switch file(s)",
+            junk_files=[Path(r"C:\Games\GameVault\_quarantine\Super_Mario_Bros_Wonder\Visit_Site.url")],
+            total_files=4,
+            total_bytes=3_672_004_608,
+            findings=[
+                AuditFinding("PASS", "Malware", "Windows Defender scan completed: 0 threats detected.", "Super_Mario_Bros_Wonder"),
+                AuditFinding("PASS", "Header", "Authentic PFS0 magic signature verified at offset 0x0000.", "SuperMarioWonder.nsp"),
+                AuditFinding("PASS", "Structure", "Found 2 valid Nintendo Switch file(s) (largest: SuperMarioWonder.nsp, 3,420.0 MB).", "SuperMarioWonder.nsp"),
+                AuditFinding("WARNING", "Junk", "Site spam / shortcut file ('Visit_Site.url') — not part of the game.", "Visit_Site.url"),
+                AuditFinding("INFO", "Malware", "VirusTotal: 0 / 72 engines flagged SHA-256 hash.", "SuperMarioWonder.nsp"),
+            ],
+        )
+        self._display_audit_report(demo_report)
+
+        self._vault_demo_mode = True
+        now_ts = time.time()
+        self._quarantine_entries = [
+            VaultEntry("Super_Mario_Bros_Wonder", "Quarantine Staging", Path("C:/Games/GameVault/_quarantine/Super_Mario_Bros_Wonder"), 4, 3_672_004_608, now_ts - 300, "switch", "quarantine"),
+            VaultEntry("Metroid_Prime_Remastered", "Quarantine Staging", Path("C:/Games/GameVault/_quarantine/Metroid_Prime_Remastered"), 2, 7_194_070_220, now_ts - 3600, "switch", "quarantine"),
+            VaultEntry("Burnout_3_Takedown", "Quarantine Staging", Path("C:/Games/GameVault/_quarantine/Burnout_3_Takedown"), 3, 2_899_102_924, now_ts - 7200, "ps2", "quarantine"),
+        ]
+        self._library_entries = [
+            VaultEntry("Zelda_Tears_of_the_Kingdom", "Nintendo Switch", Path("C:/Games/GameVault/switch/Zelda_Tears_of_the_Kingdom"), 3, 17_482_100_000, now_ts - 86400, "switch", "library"),
+            VaultEntry("Gran_Turismo_4", "PlayStation 2", Path("C:/Games/GameVault/ps2/Gran_Turismo_4"), 1, 5_153_960_755, now_ts - 172800, "ps2", "library"),
+            VaultEntry("Mario_Kart_8_Deluxe", "Nintendo Switch", Path("C:/Games/GameVault/switch/Mario_Kart_8_Deluxe"), 2, 11_489_000_000, now_ts - 259200, "switch", "library"),
+        ]
+        self._render_vault_table()
+        if self.vault_table.rowCount() > 0:
+            self.vault_table.selectRow(0)
+
+
+def main(initial_audit_path: Optional[str] = None) -> int:
+    _set_windows_app_id()
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setStyle(AppProxyStyle())
+    _apply_app_metadata_and_icon(app)
+    win = GameVaultScoutWindow(initial_audit_path=initial_audit_path, persist_state=True)
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

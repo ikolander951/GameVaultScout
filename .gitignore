@@ -1,0 +1,31 @@
+# Build & release outputs
+build/
+dist/
+*.o
+*.exe
+*.zip
+
+# Local signing keys & generated certificates (regenerated locally by signing/generate_cert.py)
+signing/*.key
+signing/*.pem
+signing/*.cer
+signing/*.pfx
+signing/*.p12
+*.key
+*.pfx
+*.p12
+
+# Python bytecode & local runtime data
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+data/
+portable.flag
+assets/_tmp_render/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
