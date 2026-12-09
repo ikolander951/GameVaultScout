@@ -67,6 +67,21 @@ from app_paths import (
     get_log_dir,
     is_portable_mode,
 )
+from bios_checker import (
+    DEFAULT_BIOS_DIR,
+    STATUS_MISSING,
+    STATUS_OK,
+    STATUS_UNKNOWN_EXTRA,
+    STATUS_WRONG_HASH,
+    BiosScanReport,
+    export_missing_csv,
+    export_missing_text,
+    inspect_bios_source,
+    install_bios_from_source,
+    load_bios_catalog,
+    recycle_bios_source,
+    scan_bios_directory,
+)
 from downloader import DownloadAndAuditWorker, StandaloneAuditWorker, find_7z_executable
 from library_sorter import (
     DEFAULT_BETTER_ON_PC_TITLES,
@@ -833,6 +848,7 @@ class GameVaultScoutWindow(QMainWindow):
         self.update_check_worker: Optional[UpdateCheckWorker] = None
         self._latest_update_info: Optional[UpdateInfo] = None
         self._verified_audit_paths: dict[str, str] = {}
+        self._last_bios_report: Optional[BiosScanReport] = None
         self.tray_icon: Optional[QSystemTrayIcon] = None
 
         self._quarantine_entries: list[VaultEntry] = []
@@ -863,6 +879,7 @@ class GameVaultScoutWindow(QMainWindow):
         self._build_scout_page()
         self._build_auditor_page()
         self._build_vault_page()
+        self._build_bios_page()
         self._build_settings_page()
         self._install_shortcuts()
         self._setup_tray_icon()
@@ -1027,6 +1044,13 @@ class GameVaultScoutWindow(QMainWindow):
         self.vault_open_btn.setIcon(get_icon("external_link", p.text_primary, 15))
         self.vault_delete_btn.setIcon(get_icon("trash", "#ffffff", 15))
 
+        # BIOS Checker icons
+        self.bios_scan_btn.setIcon(get_icon("refresh", "#ffffff", 15))
+        self.bios_install_btn.setIcon(get_icon("download", "#ffffff", 15))
+        self.bios_copy_missing_btn.setIcon(get_icon("copy", p.text_primary, 14))
+        self.bios_export_csv_btn.setIcon(get_icon("file_export", p.text_primary, 14))
+        self.bios_open_dir_btn.setIcon(get_icon("folder", p.text_primary, 14))
+
         # Settings icons & appearance segmented buttons
         self.lib_browse_btn.setIcon(get_icon("folder", p.text_primary, 14))
         self.lib_open_btn.setIcon(get_icon("external_link", p.text_primary, 14))
@@ -1053,6 +1077,8 @@ class GameVaultScoutWindow(QMainWindow):
         self.vault_table.viewport().update()
         if hasattr(self, "sites_table"):
             self.sites_table.viewport().update()
+        if hasattr(self, "bios_table"):
+            self.bios_table.viewport().update()
 
         if save and self._persist_state:
             self.config["theme_mode"] = norm
@@ -1067,6 +1093,8 @@ class GameVaultScoutWindow(QMainWindow):
             self.nav_rail.set_active_index(idx)
             if idx == 2 and not self._vault_demo_mode:
                 self._refresh_vault_view(silent=True)
+            elif idx == 3 and self._last_bios_report is None:
+                self._scan_bios_folder(silent=True)
 
     def _build_menu_bar(self) -> None:
         menu_bar = self.menuBar()
@@ -1116,7 +1144,8 @@ class GameVaultScoutWindow(QMainWindow):
             (0, "Scout && Download", "Ctrl+1"),
             (1, "Security Auditor", "Ctrl+2"),
             (2, "Vault && Quarantine", "Ctrl+3"),
-            (3, "Settings", "Ctrl+4"),
+            (3, "BIOS Checker", "Ctrl+4"),
+            (4, "Settings", "Ctrl+5"),
         ):
             act = QAction(label, self)
             act.setShortcut(QKeySequence(shortcut))
@@ -1154,7 +1183,7 @@ class GameVaultScoutWindow(QMainWindow):
         tools_menu.addSeparator()
         act_settings = QAction("&Settings", self)
         act_settings.setShortcut(QKeySequence("Ctrl+,"))
-        act_settings.triggered.connect(lambda: self._switch_page(3))
+        act_settings.triggered.connect(lambda: self._switch_page(4))
         tools_menu.addAction(act_settings)
 
         # Help
@@ -1199,6 +1228,9 @@ class GameVaultScoutWindow(QMainWindow):
         elif cur == 2:
             self.vault_filter_input.setFocus()
             self.vault_filter_input.selectAll()
+        elif cur == 3:
+            self.bios_filter_input.setFocus()
+            self.bios_filter_input.selectAll()
 
     def _setup_tray_icon(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable() or self._app_icon.isNull():
@@ -1263,6 +1295,7 @@ class GameVaultScoutWindow(QMainWindow):
             "skipped_update_version": "",
             "site_profiles": {},
             "rom_root": DEFAULT_ROM_ROOT,
+            "bios_dir": DEFAULT_BIOS_DIR,
             "sort_manifest_dir": DEFAULT_MANIFEST_DIR,
             "auto_sort_verified": False,
             "better_on_pc_list": list(DEFAULT_BETTER_ON_PC_TITLES),
@@ -1304,6 +1337,7 @@ class GameVaultScoutWindow(QMainWindow):
         self.config["desktop_notifications"] = self.notify_chk.isChecked()
         self.config["auto_check_updates"] = self.auto_update_chk.isChecked()
         self.config["rom_root"] = self.rom_root_input.text().strip() or DEFAULT_ROM_ROOT
+        self.config["bios_dir"] = self.bios_dir_input.text().strip() or DEFAULT_BIOS_DIR
         self.config["sort_manifest_dir"] = self.manifest_dir_input.text().strip() or DEFAULT_MANIFEST_DIR
         self.config["auto_sort_verified"] = self.auto_sort_chk.isChecked()
         self.config["better_on_pc_list"] = [
@@ -1891,7 +1925,101 @@ class GameVaultScoutWindow(QMainWindow):
         self.pages.addWidget(page)
 
     # ------------------------------------------------------------------
-    # Page 3: Settings
+    # Page 3: BIOS Checker
+    # ------------------------------------------------------------------
+    def _build_bios_page(self) -> None:
+        page = QWidget()
+        page.setObjectName("pageContainer")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+
+        header_row, _ = self._make_page_header(
+            "BIOS Checker",
+            "Verify local BIOS files by MD5 against EmuDeck & Libretro tables. Never downloads BIOS files.",
+        )
+        self.bios_scan_btn = QPushButton("Scan BIOS Folder")
+        self.bios_scan_btn.setObjectName("primaryBtn")
+        self.bios_scan_btn.setCursor(Qt.PointingHandCursor)
+        self.bios_scan_btn.clicked.connect(lambda: self._scan_bios_folder(silent=False))
+        header_row.addWidget(self.bios_scan_btn, 0, Qt.AlignBottom)
+        layout.addLayout(header_row)
+
+        # Summary & Filter Row
+        bar = QHBoxLayout()
+        bar.setSpacing(12)
+        self.bios_summary_lbl = QLabel("Click 'Scan BIOS Folder' to check your BIOS files.")
+        self.bios_summary_lbl.setObjectName("mutedLabel")
+        self.bios_only_problems_chk = QCheckBox("Only problems")
+        self.bios_only_problems_chk.toggled.connect(self._render_bios_table)
+        self.bios_filter_input = QLineEdit()
+        self.bios_filter_input.setPlaceholderText("Filter systems, filenames, MD5s...")
+        self.bios_filter_input.setClearButtonEnabled(True)
+        self.bios_filter_input.setMinimumWidth(220)
+        self.bios_filter_input.setMaximumWidth(280)
+        self.bios_filter_input.textChanged.connect(self._render_bios_table)
+
+        bar.addWidget(self.bios_summary_lbl, 1)
+        bar.addWidget(self.bios_only_problems_chk)
+        bar.addWidget(self.bios_filter_input)
+        layout.addLayout(bar)
+
+        # Grouped BIOS Table
+        self.bios_table = QTableWidget(0, 6)
+        self.bios_table.setHorizontalHeaderLabels(
+            ["System / Filename", "Status", "Required", "Emulator", "Expected MD5", "Actual MD5"]
+        )
+        self.bios_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.bios_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.bios_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.bios_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Interactive)
+        self.bios_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Interactive)
+        self.bios_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Interactive)
+        self.bios_table.setColumnWidth(3, 190)
+        self.bios_table.setColumnWidth(4, 210)
+        self.bios_table.setColumnWidth(5, 210)
+        self.bios_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.bios_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.bios_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.bios_table.setAlternatingRowColors(True)
+        self.bios_table.setShowGrid(False)
+        self.bios_table.verticalHeader().setVisible(False)
+        self.bios_table.verticalHeader().setDefaultSectionSize(36)
+        self.bios_badge_delegate = StatusBadgeDelegate(self.bios_table)
+        self.bios_table.setItemDelegateForColumn(1, self.bios_badge_delegate)
+        layout.addWidget(self.bios_table, 1)
+
+        # Action Row
+        b_actions = QHBoxLayout()
+        b_actions.setSpacing(8)
+        self.bios_install_btn = QPushButton("Install BIOS File / ZIP...")
+        self.bios_install_btn.setObjectName("successBtn")
+        self.bios_install_btn.setCursor(Qt.PointingHandCursor)
+        self.bios_install_btn.clicked.connect(self._install_bios_from_dialog)
+
+        self.bios_copy_missing_btn = QPushButton("Copy Missing List (Text)")
+        self.bios_copy_missing_btn.setCursor(Qt.PointingHandCursor)
+        self.bios_copy_missing_btn.clicked.connect(self._copy_missing_bios_text)
+
+        self.bios_export_csv_btn = QPushButton("Export Missing CSV...")
+        self.bios_export_csv_btn.setCursor(Qt.PointingHandCursor)
+        self.bios_export_csv_btn.clicked.connect(self._export_missing_bios_csv)
+
+        self.bios_open_dir_btn = QPushButton("Open BIOS Folder")
+        self.bios_open_dir_btn.setCursor(Qt.PointingHandCursor)
+        self.bios_open_dir_btn.clicked.connect(self._open_bios_folder)
+
+        b_actions.addWidget(self.bios_install_btn)
+        b_actions.addWidget(self.bios_copy_missing_btn)
+        b_actions.addWidget(self.bios_export_csv_btn)
+        b_actions.addStretch(1)
+        b_actions.addWidget(self.bios_open_dir_btn)
+        layout.addLayout(b_actions)
+
+        self.pages.addWidget(page)
+
+    # ------------------------------------------------------------------
+    # Page 4: Settings
     # ------------------------------------------------------------------
     def _build_settings_page(self) -> None:
         page = QWidget()
@@ -2026,6 +2154,17 @@ class GameVaultScoutWindow(QMainWindow):
         rom_row.addWidget(self.rom_root_input, 1)
         rom_row.addWidget(self.rom_browse_btn)
 
+        bios_lbl = QLabel("BIOS Folder (default: C:\\Emulation\\bios)")
+        bios_lbl.setObjectName("mutedLabel")
+        self.bios_dir_input = QLineEdit(str(self.config.get("bios_dir") or DEFAULT_BIOS_DIR))
+        bios_row = QHBoxLayout()
+        bios_row.setSpacing(8)
+        self.bios_browse_btn = QPushButton("Browse...")
+        self.bios_browse_btn.setCursor(Qt.PointingHandCursor)
+        self.bios_browse_btn.clicked.connect(lambda: self._browse_dir_into(self.bios_dir_input, "Select BIOS Folder"))
+        bios_row.addWidget(self.bios_dir_input, 1)
+        bios_row.addWidget(self.bios_browse_btn)
+
         man_lbl = QLabel("Sort Manifest CSV Folder (default: C:\\Emulation\\tools)")
         man_lbl.setObjectName("mutedLabel")
         self.manifest_dir_input = QLineEdit(str(self.config.get("sort_manifest_dir") or DEFAULT_MANIFEST_DIR))
@@ -2064,6 +2203,8 @@ class GameVaultScoutWindow(QMainWindow):
 
         srl.addWidget(rom_lbl)
         srl.addLayout(rom_row)
+        srl.addWidget(bios_lbl)
+        srl.addLayout(bios_row)
         srl.addWidget(man_lbl)
         srl.addLayout(man_row)
         srl.addWidget(self.auto_sort_chk)
@@ -2464,7 +2605,7 @@ class GameVaultScoutWindow(QMainWindow):
         grid.setHorizontalSpacing(24)
         grid.setVerticalSpacing(8)
         shortcuts = [
-            ("Ctrl + 1 / 2 / 3 / 4", "Switch between Scout, Auditor, Vault, Settings"),
+            ("Ctrl + 1..5", "Switch between Scout, Auditor, Vault, BIOS, Settings"),
             ("Ctrl + L", "Jump to Scout & focus URL input"),
             ("Ctrl + F", "Focus search/filter bar on current view"),
             ("Ctrl + O", "Open folder in Security Auditor"),
@@ -3628,6 +3769,204 @@ class GameVaultScoutWindow(QMainWindow):
             self.toast.show_toast(f"Sent '{entry.name}' to Recycle Bin", tone="info")
         except Exception as exc:
             QMessageBox.warning(self, "Recycle Failed", str(exc))
+
+    # ------------------------------------------------------------------
+    # BIOS Checker Handlers
+    # ------------------------------------------------------------------
+    def _current_bios_dir(self) -> Path:
+        if hasattr(self, "bios_dir_input"):
+            return Path(self.bios_dir_input.text().strip() or DEFAULT_BIOS_DIR)
+        return Path(str(self.config.get("bios_dir") or DEFAULT_BIOS_DIR))
+
+    def _open_bios_folder(self) -> None:
+        self._open_local_dir(self._current_bios_dir())
+
+    def _scan_bios_folder(self, silent: bool = False) -> None:
+        bios_dir = self._current_bios_dir()
+        try:
+            report = scan_bios_directory(bios_dir)
+        except Exception as exc:
+            QMessageBox.warning(self, "BIOS Scan Error", str(exc))
+            return
+        self._last_bios_report = report
+        self._render_bios_table()
+        counts = report.summary_counts()
+        if not silent:
+            tone = "success" if counts["problems"] == 0 else "info"
+            self.toast.show_toast(
+                f"BIOS scan complete: {counts['ok']} OK · {counts['missing']} Missing · {counts['wrong_hash']} Wrong hash",
+                tone=tone,
+            )
+
+    def _render_bios_table(self) -> None:
+        report = self._last_bios_report
+        if report is None:
+            self.bios_table.setRowCount(0)
+            return
+
+        counts = report.summary_counts()
+        self.bios_summary_lbl.setText(
+            f"{report.bios_dir}  ·  {counts['ok']} OK · {counts['missing']} Missing · "
+            f"{counts['wrong_hash']} Wrong hash · {counts['unknown_extra']} Unknown extra"
+        )
+
+        only_problems = self.bios_only_problems_chk.isChecked()
+        q = self.bios_filter_input.text().strip()
+        groups = report.grouped_by_system(only_problems=only_problems, query=q)
+
+        total_rows = sum(1 + len(entries) for _sid, _sname, entries in groups)
+        self.bios_table.setRowCount(total_rows)
+
+        tone_map = {
+            STATUS_OK: "success",
+            STATUS_WRONG_HASH: "danger",
+            STATUS_MISSING: "warning",
+            STATUS_UNKNOWN_EXTRA: "accent",
+        }
+
+        row_idx = 0
+        for _sid, sname, entries in groups:
+            ok_in_grp = sum(1 for e in entries if e.status == STATUS_OK)
+            hdr = QTableWidgetItem(f"{sname} ({ok_in_grp}/{len(entries)} OK)")
+            hfont = QFont()
+            hfont.setWeight(QFont.Bold)
+            hdr.setFont(hfont)
+            self.bios_table.setItem(row_idx, 0, hdr)
+            for c in range(1, 6):
+                blank = QTableWidgetItem("")
+                self.bios_table.setItem(row_idx, c, blank)
+            self.bios_table.setSpan(row_idx, 0, 1, 6)
+            row_idx += 1
+
+            for e in entries:
+                self.bios_table.setSpan(row_idx, 0, 1, 1)
+                fn_item = QTableWidgetItem(f"    {e.filename}")
+                fn_item.setToolTip(f"{e.filename}\n{e.description}")
+                st_item = QTableWidgetItem(e.status)
+                st_item.setData(Qt.UserRole + 1, tone_map.get(e.status, "muted"))
+                req_txt = "—" if e.required is None else ("Required" if e.required else "Optional")
+                req_item = QTableWidgetItem(req_txt)
+                emu_item = QTableWidgetItem(e.emulator)
+                exp_item = QTableWidgetItem(e.expected_md5)
+                exp_item.setToolTip(e.expected_md5)
+                act_item = QTableWidgetItem(e.actual_md5 or "—")
+                act_item.setToolTip(str(e.actual_path or e.actual_md5 or ""))
+
+                self.bios_table.setItem(row_idx, 0, fn_item)
+                self.bios_table.setItem(row_idx, 1, st_item)
+                self.bios_table.setItem(row_idx, 2, req_item)
+                self.bios_table.setItem(row_idx, 3, emu_item)
+                self.bios_table.setItem(row_idx, 4, exp_item)
+                self.bios_table.setItem(row_idx, 5, act_item)
+                row_idx += 1
+
+    def _install_bios_from_dialog(self) -> None:
+        src_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Local BIOS File or ZIP Archive",
+            str(Path.home() / "Downloads"),
+            "BIOS Files & Archives (*.zip *.bin *.rom *.img *.pce);;All Files (*.*)",
+        )
+        if not src_str:
+            return
+        src = Path(src_str)
+        bios_dir = self._current_bios_dir()
+        manifest_dir = Path(self.manifest_dir_input.text().strip() or DEFAULT_MANIFEST_DIR)
+
+        try:
+            candidates = inspect_bios_source(src)
+        except Exception as exc:
+            QMessageBox.warning(self, "BIOS Inspection Error", str(exc))
+            return
+
+        mismatches = [c for c in candidates if c.status == "mismatch" and c.requirement is not None]
+        allow_override = False
+        if mismatches:
+            details = "\n".join(
+                f"  - {c.source_label} -> {c.requirement.filename}\n"
+                f"    Expected MD5: {c.requirement.expected_md5_display()}\n"
+                f"    Actual MD5:   {c.actual_md5}"
+                for c in mismatches
+                if c.requirement is not None
+            )
+            ans = QMessageBox.warning(
+                self,
+                "BIOS MD5 Hash Mismatch",
+                "The following BIOS file(s) failed MD5 verification BEFORE copying:\n\n"
+                f"{details}\n\n"
+                "Refuse mismatched files (recommended), or click Yes to override and install them anyway?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            allow_override = ans == QMessageBox.Yes
+
+        res = install_bios_from_source(
+            source_path=src,
+            bios_dir=bios_dir,
+            allow_mismatch_override=allow_override,
+            manifest_dir=manifest_dir,
+        )
+
+        # Immediately update UI with re-scanned BIOS report
+        if res.updated_report is not None:
+            self._last_bios_report = res.updated_report
+            self._render_bios_table()
+
+        if res.installed and res.source_in_downloads:
+            ans = QMessageBox.question(
+                self,
+                "Recycle Source File?",
+                f"Installed {len(res.installed)} BIOS file(s) from your Downloads folder:\n{src}\n\n"
+                "Send the source file in Downloads to the Windows Recycle Bin (logged in manifest CSV)?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans == QMessageBox.Yes:
+                try:
+                    recycle_bios_source(src, manifest_dir=manifest_dir)
+                except Exception as exc:
+                    QMessageBox.warning(self, "Recycle Failed", str(exc))
+
+        missing_left = len(res.updated_report.missing_entries()) if res.updated_report else 0
+        summary = (
+            f"Installed: {len(res.installed)} · Refused mismatches: {len(res.refused_mismatches)} · "
+            f"Unrecognized: {len(res.unrecognized)} · Remaining missing/wrong: {missing_left}"
+        )
+        if res.errors:
+            QMessageBox.warning(self, "BIOS Install Finished with Errors", summary + "\n\n" + "\n".join(res.errors))
+        elif not res.installed and not res.refused_mismatches:
+            QMessageBox.information(self, "No Matching BIOS Found", f"No recognized BIOS files were found in:\n{src}")
+        else:
+            self.toast.show_toast(summary, tone="success" if res.installed else "warning")
+
+    def _copy_missing_bios_text(self) -> None:
+        if self._last_bios_report is None:
+            self._scan_bios_folder(silent=True)
+        if self._last_bios_report is None:
+            return
+        text = export_missing_text(self._last_bios_report)
+        QApplication.clipboard().setText(text)
+        self.toast.show_toast("Copied missing BIOS list to clipboard", tone="success")
+
+    def _export_missing_bios_csv(self) -> None:
+        if self._last_bios_report is None:
+            self._scan_bios_folder(silent=True)
+        if self._last_bios_report is None:
+            return
+        default_name = f"gamevault-missing-bios-{datetime.now().strftime('%Y%m%d')}.csv"
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Missing BIOS List (CSV)",
+            str(Path.home() / default_name),
+            "CSV Files (*.csv);;All Files (*.*)",
+        )
+        if not out_path:
+            return
+        try:
+            Path(out_path).write_text(export_missing_csv(self._last_bios_report), encoding="utf-8")
+            self.toast.show_toast(f"Exported missing BIOS CSV to {Path(out_path).name}", tone="success")
+        except OSError as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
 
     # ------------------------------------------------------------------
     # Visual QA Demo Showcase Loader (--screenshot only)

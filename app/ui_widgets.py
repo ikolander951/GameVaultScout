@@ -362,7 +362,8 @@ class NavRail(QFrame):
             ("compass", "Scout & Download", "Ctrl+1"),
             ("shield", "Security Auditor", "Ctrl+2"),
             ("hard_drive", "Vault & Quarantine", "Ctrl+3"),
-            ("sliders", "Settings", "Ctrl+4"),
+            ("layers", "BIOS Checker", "Ctrl+4"),
+            ("sliders", "Settings", "Ctrl+5"),
         ]
         self.nav_buttons: list[NavButton] = []
         for idx, (icon_name, label, shortcut_tip) in enumerate(nav_defs):

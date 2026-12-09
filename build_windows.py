@@ -299,11 +299,21 @@ def step_stage_bundle(exe_path: Path) -> None:
     shutil.copy2(ROOT / "changelog.html", STAGE_DIR / "changelog.html")
     shutil.copy2(ROOT / "LICENSE.txt", STAGE_DIR / "LICENSE.txt")
 
-    # Python app sources (.py only)
+    # Python app sources (.py) and bundled data files (app/data/*)
     app_dest = STAGE_DIR / "app"
     app_dest.mkdir(parents=True, exist_ok=True)
     for py_file in sorted(APP_SRC_DIR.glob("*.py")):
         shutil.copy2(py_file, app_dest / py_file.name)
+    app_data_src = APP_SRC_DIR / "data"
+    if app_data_src.is_dir():
+        app_data_dest = app_dest / "data"
+        app_data_dest.mkdir(parents=True, exist_ok=True)
+        for data_file in sorted(app_data_src.rglob("*")):
+            if data_file.is_file():
+                rel = data_file.relative_to(app_data_src)
+                target = app_data_dest / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(data_file, target)
 
     # Runtime visual assets
     assets_dest = STAGE_DIR / "assets"
