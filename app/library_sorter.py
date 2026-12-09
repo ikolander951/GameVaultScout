@@ -1,0 +1,1123 @@
+from __future__ import annotations
+
+import csv
+import ctypes
+import hashlib
+import os
+import re
+import shutil
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+from system_profiles import ALL_GAME_EXTENSIONS, SYSTEM_PROFILES, detect_system_from_text
+
+DEFAULT_ROM_ROOT = r"C:\Emulation\roms"
+DEFAULT_MANIFEST_DIR = r"C:\Emulation\tools"
+MANIFEST_FILENAME_PREFIX = "gamevault-sort-manifest-"
+MANIFEST_COLUMNS = ("timestamp", "action", "source", "destination", "sha256")
+
+FORBIDDEN_SUBDIRS = frozenset({"media"})
+NO_M3U_SYSTEMS = frozenset({"3do"})
+
+DEFAULT_BETTER_ON_PC_TITLES: tuple[str, ...] = (
+    "FFX/X-2",
+    "Kingdom Hearts",
+    "Okami",
+    "Disgaea",
+    "SMT Nocturne HD",
+    "Persona 3 Reload",
+    "FF I–VI Pixel Remasters",
+)
+
+# Available system override choices (system_profiles + 3do + classic splits)
+SORTABLE_SYSTEMS: tuple[tuple[str, str], ...] = (
+    ("switch", "Nintendo Switch (switch)"),
+    ("ps3", "PlayStation 3 (ps3)"),
+    ("wiiu", "Nintendo Wii U (wiiu)"),
+    ("3ds", "Nintendo 3DS (3ds)"),
+    ("ps2", "PlayStation 2 (ps2)"),
+    ("ps1", "PlayStation 1 (ps1)"),
+    ("psp", "PlayStation Portable (psp)"),
+    ("3do", "3DO Interactive Multiplayer (3do)"),
+    ("gc_wii", "GameCube / Wii (gc_wii)"),
+    ("gc", "Nintendo GameCube (gc)"),
+    ("wii", "Nintendo Wii (wii)"),
+    ("nds", "Nintendo DS (nds)"),
+    ("n64", "Nintendo 64 (n64)"),
+    ("gba", "Game Boy Advance (gba)"),
+    ("retro", "Retro Classics (retro)"),
+    ("nes", "NES (nes)"),
+    ("snes", "SNES (snes)"),
+    ("genesis", "Sega Genesis / Mega Drive (genesis)"),
+    ("gb", "Game Boy (gb)"),
+    ("gbc", "Game Boy Color (gbc)"),
+    ("saturn", "Sega Saturn (saturn)"),
+    ("dreamcast", "Sega Dreamcast (dreamcast)"),
+    ("pc", "PC Game (pc)"),
+)
+
+
+class MediaJunctionProtectedError(RuntimeError):
+    """Raised if any sort operation attempts to write into roms\\<system>\\media."""
+
+
+class AuditNotVerifiedError(RuntimeError):
+    """Raised when attempting to sort files that did not pass the security audit."""
+
+
+# ---------------------------------------------------------------------------
+# Recycle Bin Deletion via SHFileOperationW (FOF_ALLOWUNDO — never hard delete)
+# ---------------------------------------------------------------------------
+
+FO_DELETE = 0x0003
+FOF_SILENT = 0x0004
+FOF_NOCONFIRMATION = 0x0010
+FOF_ALLOWUNDO = 0x0040
+FOF_NOERRORUI = 0x0400
+
+
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("wFunc", ctypes.c_uint),
+        ("pFrom", ctypes.c_wchar_p),
+        ("pTo", ctypes.c_wchar_p),
+        ("fFlags", ctypes.c_uint16),
+        ("fAnyOperationsAborted", ctypes.c_int),
+        ("hNameMappings", ctypes.c_void_p),
+        ("lpszProgressTitle", ctypes.c_wchar_p),
+    ]
+
+
+def send_to_recycle_bin(path: Path) -> None:
+    """Move a file or directory to the Windows Recycle Bin using SHFileOperationW(FOF_ALLOWUNDO)."""
+    target = Path(path).resolve()
+    if not target.exists():
+        return
+    if os.name != "nt" or not hasattr(ctypes, "windll"):
+        raise RuntimeError(
+            "Windows Recycle Bin API (SHFileOperationW) is unavailable on this platform; "
+            "refusing to perform a hard delete."
+        )
+
+    op = _SHFILEOPSTRUCTW()
+    op.hwnd = None
+    op.wFunc = FO_DELETE
+    op.pFrom = f"{target}\0\0"
+    op.pTo = None
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    op.fAnyOperationsAborted = 0
+    op.hNameMappings = None
+    op.lpszProgressTitle = None
+
+    shell32 = ctypes.windll.shell32
+    result = shell32.SHFileOperationW(ctypes.byref(op))
+    if result != 0 or op.fAnyOperationsAborted:
+        raise OSError(f"SHFileOperationW failed to recycle '{target}' (error code {result}).")
+
+
+# ---------------------------------------------------------------------------
+# Hashing & Safety Helpers
+# ---------------------------------------------------------------------------
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _normalize_text(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text or "")
+    stripped = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^a-z0-9]+", " ", stripped.lower()).strip()
+    return cleaned
+
+
+def assert_not_media_path(rom_root: Path, system_id: str, dest: Path) -> None:
+    """Strictly forbid writing anything inside <rom_root>\\<system>\\media (it is a junction)."""
+    media_dir = (Path(rom_root) / system_id / "media").resolve()
+    dest_resolved = Path(dest).resolve()
+    if dest_resolved == media_dir or dest_resolved.is_relative_to(media_dir):
+        raise MediaJunctionProtectedError(
+            f"Refused to write into protected media junction: {dest}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# System Detection (reusing system_profiles.py + extension + magic headers)
+# ---------------------------------------------------------------------------
+
+_UNIQUE_EXT_TO_SYSTEM: dict[str, str] = {
+    ".nsp": "switch",
+    ".xci": "switch",
+    ".nsz": "switch",
+    ".xcz": "switch",
+    ".pkg": "ps3",
+    ".wua": "wiiu",
+    ".wux": "wiiu",
+    ".wud": "wiiu",
+    ".rpx": "wiiu",
+    ".3ds": "3ds",
+    ".cia": "3ds",
+    ".cci": "3ds",
+    ".cxi": "3ds",
+    ".3dsx": "3ds",
+    ".rvz": "gc_wii",
+    ".wbfs": "gc_wii",
+    ".gcz": "gc_wii",
+    ".gcm": "gc_wii",
+    ".wia": "gc_wii",
+    ".nds": "nds",
+    ".dsi": "nds",
+    ".z64": "n64",
+    ".v64": "n64",
+    ".n64": "n64",
+    ".gba": "gba",
+    ".nes": "retro",
+    ".sfc": "retro",
+    ".smc": "retro",
+    ".md": "retro",
+    ".gen": "retro",
+    ".gb": "retro",
+    ".gbc": "retro",
+    ".sms": "retro",
+    ".gg": "retro",
+    ".pce": "retro",
+}
+
+
+def _detect_system_from_magic(file_path: Path) -> Optional[str]:
+    if not file_path.is_file():
+        return None
+    ext = file_path.suffix.lower()
+    try:
+        file_size = file_path.stat().st_size
+        with open(file_path, "rb") as f:
+            for sys_id, prof in SYSTEM_PROFILES.items():
+                sig_list = prof.magic_headers.get(ext)
+                if not sig_list:
+                    continue
+                for offset, magic in sig_list:
+                    if file_size >= offset + len(magic):
+                        f.seek(offset)
+                        if f.read(len(magic)) == magic:
+                            # ISO9660 CD001 is shared across PS1/PS2/PS3/3DO, so don't force PS3 from CD001 alone
+                            if magic == b"CD001":
+                                continue
+                            return sys_id
+    except OSError:
+        return None
+    return None
+
+
+def detect_system_for_path(target: Path) -> str:
+    """Detect system ID using binary magic headers, extension, and system_profiles.py hints."""
+    low_str = str(target).lower()
+    if re.search(r"(?:^|[\\/_\-\s\(\[])3do(?:$|[\\/_\-\s\)\]])", low_str):
+        return "3do"
+
+    if target.is_file():
+        magic_sys = _detect_system_from_magic(target)
+        if magic_sys:
+            return magic_sys
+        ext = target.suffix.lower()
+        if ext in _UNIQUE_EXT_TO_SYSTEM:
+            return _UNIQUE_EXT_TO_SYSTEM[ext]
+
+    text_guess = detect_system_from_text(low_str)
+    if text_guess:
+        return text_guess
+
+    if target.is_dir():
+        for child in sorted(target.rglob("*")):
+            if child.is_file():
+                magic_sys = _detect_system_from_magic(child)
+                if magic_sys:
+                    return magic_sys
+                ext = child.suffix.lower()
+                if ext in _UNIQUE_EXT_TO_SYSTEM:
+                    return _UNIQUE_EXT_TO_SYSTEM[ext]
+                hint = detect_system_from_text(str(child))
+                if hint:
+                    return hint
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Rule 1: No-Intro / Redump Tag Parsing -> Main Folder vs. Underscore Subfolder
+# ---------------------------------------------------------------------------
+
+_PAREN_TAG_RE = re.compile(r"\(([^()]+)\)")
+_BRACKET_TAG_RE = re.compile(r"\[([^\[\]]+)\]")
+
+_LANGUAGE_MAP: dict[str, str] = {
+    "fr": "french",
+    "france": "french",
+    "french": "french",
+    "de": "german",
+    "germany": "german",
+    "german": "german",
+    "es": "spanish",
+    "spain": "spanish",
+    "spanish": "spanish",
+    "it": "italian",
+    "italy": "italian",
+    "italian": "italian",
+    "ko": "korean",
+    "korea": "korean",
+    "korean": "korean",
+    "zh": "chinese",
+    "china": "chinese",
+    "taiwan": "chinese",
+    "hong kong": "chinese",
+    "chinese": "chinese",
+    "pt": "portuguese",
+    "brazil": "portuguese",
+    "portugal": "portuguese",
+    "portuguese": "portuguese",
+    "ru": "russian",
+    "russia": "russian",
+    "russian": "russian",
+    "nl": "dutch",
+    "netherlands": "dutch",
+    "dutch": "dutch",
+    "sv": "swedish",
+    "sweden": "swedish",
+    "swedish": "swedish",
+    "pl": "polish",
+    "poland": "polish",
+    "polish": "polish",
+    "da": "danish",
+    "denmark": "danish",
+    "danish": "danish",
+    "no": "norwegian",
+    "norway": "norwegian",
+    "norwegian": "norwegian",
+    "fi": "finnish",
+    "finland": "finnish",
+    "finnish": "finnish",
+}
+
+_ENGLISH_REGIONS = frozenset({"usa", "u", "world", "w", "uk", "united kingdom", "australia", "canada"})
+_EUROPE_REGIONS = frozenset({"europe", "eu", "e"})
+_JAPAN_REGIONS = frozenset({"japan", "jp", "jpn", "j", "ja"})
+_KNOWN_LANG_CODES = frozenset({"en", "ja", "fr", "de", "es", "it", "ko", "zh", "pt", "ru", "nl", "sv", "pl", "da", "no", "fi"})
+
+
+@dataclass(frozen=True)
+class TagClassification:
+    subfolder: str  # "" for main system folder, else "_hacks", "_translations", "_japan", "_<language>", "_demos", "_prototypes"
+    rule_label: str
+
+
+def classify_rom_tags(filename: str) -> TagClassification:
+    """
+    Classify a No-Intro / Redump filename into main folder ("") or underscore subfolder:
+      - _translations ([T-En], [T+Eng], (Translated En), (English Translation))
+      - _hacks ([h], [h1], [h1C], (Hack), (ROM Hack))
+      - _demos ((Demo), (Demo 1), (Kiosk), (Trial), (Taikenban))
+      - _prototypes ((Proto), (Prototype), (Beta), (Beta 1), (Alpha), (Sample), (Pre-release))
+      - Main folder ("") for US/Europe English / World releases
+      - _japan for Japan-only releases
+      - _<language> for non-English language/region releases
+    """
+    stem = Path(filename).stem
+    paren_tags = [m.group(1).strip() for m in _PAREN_TAG_RE.finditer(stem)]
+    bracket_tags = [m.group(1).strip() for m in _BRACKET_TAG_RE.finditer(stem)]
+
+    # 1. Translations (takes precedence over (Japan) so "Game (Japan) [T-En]" -> _translations)
+    for bt in bracket_tags:
+        if re.match(r"^t[\-+]", bt, re.IGNORECASE) or "translation" in bt.lower():
+            return TagClassification("_translations", f"Translation tag [{bt}] -> _translations")
+    for pt in paren_tags:
+        low = pt.lower()
+        if "translat" in low or re.match(r"^t[\-+]", low):
+            return TagClassification("_translations", f"Translation tag ({pt}) -> _translations")
+
+    # 2. Hacks
+    for bt in bracket_tags:
+        if re.match(r"^h(?:\d+[a-z]*|[a-z]*|\b)", bt, re.IGNORECASE) or "hack" in bt.lower():
+            return TagClassification("_hacks", f"Hack tag [{bt}] -> _hacks")
+    for pt in paren_tags:
+        low = pt.lower()
+        if low == "hack" or "rom hack" in low or low.startswith("hack ") or low.endswith(" hack"):
+            return TagClassification("_hacks", f"Hack tag ({pt}) -> _hacks")
+
+    # 3. Demos
+    for pt in paren_tags:
+        low = pt.lower()
+        if re.search(r"\b(demo|kiosk|trial|taikenban|playable\s+demo|promo)\b", low):
+            return TagClassification("_demos", f"Demo tag ({pt}) -> _demos")
+    for bt in bracket_tags:
+        if re.search(r"\bdemo\b", bt.lower()):
+            return TagClassification("_demos", f"Demo tag [{bt}] -> _demos")
+
+    # 4. Prototypes / Betas
+    for pt in paren_tags:
+        low = pt.lower()
+        if re.search(r"\b(proto|prototype|beta|alpha|sample|pre-?release)\b", low):
+            return TagClassification("_prototypes", f"Prototype/Beta tag ({pt}) -> _prototypes")
+    for bt in bracket_tags:
+        if re.search(r"\b(proto|prototype|beta|alpha)\b", bt.lower()):
+            return TagClassification("_prototypes", f"Prototype/Beta tag [{bt}] -> _prototypes")
+
+    # 5. Region & Language analysis
+    has_us_or_world = False
+    has_europe = False
+    has_japan = False
+    explicit_lang_list: list[str] = []
+    other_languages: list[str] = []
+
+    for pt in paren_tags:
+        tokens = [tok.strip().lower() for tok in pt.split(",") if tok.strip()]
+        if not tokens:
+            continue
+        # Detect No-Intro language-list tags like (En,Fr,De) or (Fr,De)
+        if all(tok in _KNOWN_LANG_CODES or tok.startswith("en-") for tok in tokens):
+            explicit_lang_list.extend(tokens)
+            for tok in tokens:
+                if tok in _LANGUAGE_MAP:
+                    other_languages.append(_LANGUAGE_MAP[tok])
+            continue
+
+        for tok in tokens:
+            if tok in _ENGLISH_REGIONS:
+                has_us_or_world = True
+            elif tok in _EUROPE_REGIONS:
+                has_europe = True
+            elif tok in _JAPAN_REGIONS:
+                has_japan = True
+            elif tok in _LANGUAGE_MAP:
+                other_languages.append(_LANGUAGE_MAP[tok])
+
+    has_explicit_english = any(code == "en" or code.startswith("en-") for code in explicit_lang_list)
+
+    if has_us_or_world:
+        if explicit_lang_list and not has_explicit_english:
+            lang = other_languages[0] if other_languages else explicit_lang_list[0]
+            return TagClassification(f"_{lang}", f"Non-English release ({lang}) -> _{lang}")
+        return TagClassification("", "US/World English release -> main folder")
+
+    if has_europe:
+        if explicit_lang_list and not has_explicit_english:
+            lang = other_languages[0] if other_languages else explicit_lang_list[0]
+            return TagClassification(f"_{lang}", f"Europe non-English ({lang}) -> _{lang}")
+        return TagClassification("", "Europe English release -> main folder")
+
+    if has_explicit_english:
+        return TagClassification("", "English release -> main folder")
+
+    if has_japan and not other_languages:
+        return TagClassification("_japan", "Japan-only release -> _japan")
+
+    if other_languages:
+        lang = other_languages[0]
+        return TagClassification(f"_{lang}", f"Non-English release ({lang}) -> _{lang}")
+
+    if has_japan:
+        return TagClassification("_japan", "Japan release -> _japan")
+
+    return TagClassification("", "Main release -> main folder")
+
+
+# ---------------------------------------------------------------------------
+# Rule 2: Multi-Disc Detection & .m3u Generation (never for 3do)
+# ---------------------------------------------------------------------------
+
+_DISC_TAG_RE = re.compile(
+    r"\s*\(\s*(?:Disc|Disk|CD)\s*(\d+|[A-Za-z])(?:\s*of\s*\d+)?\s*\)",
+    re.IGNORECASE,
+)
+
+
+def extract_disc_info(filename: str) -> tuple[Optional[str], Optional[str]]:
+    """
+    If `filename` is part of a multi-disc set, return (base_title_without_disc, disc_token).
+    Otherwise return (None, None).
+    """
+    stem = Path(filename).stem
+    m = _DISC_TAG_RE.search(stem)
+    if not m:
+        return None, None
+    disc_tok = m.group(1)
+    base_title = _DISC_TAG_RE.sub("", stem).strip()
+    base_title = re.sub(r"\s{2,}", " ", base_title)
+    return base_title, disc_tok
+
+
+def _disc_sort_key(filename: str) -> tuple[int, str]:
+    _, tok = extract_disc_info(filename)
+    if tok is None:
+        return (9999, filename.lower())
+    if tok.isdigit():
+        return (int(tok), filename.lower())
+    return (ord(tok.upper()), filename.lower())
+
+
+def build_m3u_content(disc_filenames: Iterable[str]) -> str:
+    ordered = sorted(disc_filenames, key=_disc_sort_key)
+    return "\n".join(ordered) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Rule 3: Editable "Better on PC" Skip List
+# ---------------------------------------------------------------------------
+
+# Smart alias patterns for the issue's shorthand seed entries
+_SEED_ALIAS_PATTERNS: dict[str, tuple[str, ...]] = {
+    "ffx x 2": (
+        r"\bfinal fantasy x\b",
+        r"\bfinal fantasy x\s*2\b",
+        r"\bfinal fantasy 10\b",
+        r"\bffx\b",
+    ),
+    "kingdom hearts": (r"\bkingdom hearts\b",),
+    "okami": (r"\bokami\b",),
+    "disgaea": (r"\bdisgaea\b",),
+    "smt nocturne hd": (
+        r"\bsmt nocturne\b",
+        r"\bshin megami tensei(?:\s+iii)?\s+nocturne\b",
+        r"\blucifer s call\b",
+    ),
+    "persona 3 reload": (
+        r"\bpersona 3\b",
+        r"\bshin megami tensei persona 3\b",
+    ),
+    "ff i vi pixel remasters": (
+        r"\bfinal fantasy(?:\s+(?:i|ii|iii|iv|v|vi|1|2|3|4|5|6))?(?:\s+(?:and|&)\s+(?:ii|2))?(?:\s+pixel remaster)?(?:\s|$)",
+        r"\bff\s*[1-6]\b",
+    ),
+}
+
+
+def _strip_tags_for_title(filename: str) -> str:
+    stem = Path(filename).stem
+    no_tags = _PAREN_TAG_RE.sub(" ", stem)
+    no_tags = _BRACKET_TAG_RE.sub(" ", no_tags)
+    return _normalize_text(no_tags)
+
+
+def match_better_on_pc(filename: str, skip_list: Iterable[str]) -> Optional[str]:
+    """Return the matched Better-on-PC entry if `filename` matches, else None."""
+    norm_title = _strip_tags_for_title(filename)
+    if not norm_title:
+        return None
+
+    for raw_entry in skip_list:
+        entry = str(raw_entry).strip()
+        if not entry:
+            continue
+        norm_entry = _normalize_text(entry)
+        if not norm_entry:
+            continue
+
+        # Special handling for FF I-VI Pixel Remasters: match FF I..VI (not VII+)
+        if norm_entry == "ff i vi pixel remasters":
+            if re.search(r"\bfinal fantasy\s+(?:vii|viii|ix|x|xi|xii|xiii|xiv|xv|xvi|7|8|9|10|11|12|13|14|15|16)\b", norm_title):
+                continue
+            if re.search(r"\bfinal fantasy\s+(?:tactics|adventure|legend|mystic|crystal|type|dirge|crisis|dissidia)\b", norm_title):
+                continue
+            if re.fullmatch(r"final fantasy", norm_title) or re.search(
+                r"\bfinal fantasy\s+(?:i|ii|iii|iv|v|vi|1|2|3|4|5|6)\b", norm_title
+            ) or re.search(r"\bff\s*[1-6]\b", norm_title):
+                return entry
+            continue
+
+        aliases = _SEED_ALIAS_PATTERNS.get(norm_entry)
+        if aliases:
+            for pat in aliases:
+                if re.search(pat, norm_title):
+                    return entry
+
+        # Direct normalized phrase match for any user-added entry
+        if re.search(r"(?:^|\s)" + re.escape(norm_entry) + r"(?:\s|$)", norm_title):
+            return entry
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Rule 4: Non-Game Content Detection (edutainment IS allowed)
+# ---------------------------------------------------------------------------
+
+_EDUTAINMENT_ALLOW_PATTERNS = (
+    r"\bmario is missing\b",
+    r"\bmario s time machine\b",
+    r"\bcarmen sandiego\b",
+    r"\boregon trail\b",
+    r"\breader rabbit\b",
+    r"\bmath blaster\b",
+    r"\bzoombinis\b",
+    r"\bputt putt\b",
+    r"\bfreddi fish\b",
+    r"\bpajama sam\b",
+    r"\bspy fox\b",
+    r"\bbrain age\b",
+    r"\bbig brain academy\b",
+    r"\bnumber munchers\b",
+    r"\bword munchers\b",
+    r"\bcluefinders\b",
+    r"\bjumpstart\b",
+    r"\bmagic school bus\b",
+)
+
+_NON_GAME_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("karaoke", (r"\bkaraoke\b", r"\bcd\s*g\b")),
+    (
+        "OS / Workbench / System utility",
+        (
+            r"\bworkbench\b",
+            r"\bamigaos\b",
+            r"\boperating system\b",
+            r"\baction replay\b",
+            r"\bgameshark\b",
+            r"\bcodebreaker\b",
+            r"\bxploder\b",
+            r"\bswap magic\b",
+            r"\bboot disc\b",
+            r"\bsystem disc\b",
+            r"\butility disc\b",
+            r"\bweb browser\b",
+            r"\bdreamkey\b",
+            r"\bplanetweb\b",
+            r"\bfirmware\b",
+        ),
+    ),
+    (
+        "video / media tool",
+        (
+            r"\bvideo cd\b",
+            r"\bdvd player\b",
+            r"\bmovie player\b",
+            r"\bmedia player\b",
+            r"\bmp3 player\b",
+            r"\bvideo tool\b",
+            r"\bvideo editor\b",
+            r"\bmovie maker\b",
+        ),
+    ),
+    (
+        "encyclopedia / reference",
+        (
+            r"\bencyclopedia\b",
+            r"\bencarta\b",
+            r"\bbritannica\b",
+            r"\bdictionary\b",
+            r"\bworld atlas\b",
+            r"\bthesaurus\b",
+        ),
+    ),
+    (
+        "magazine coverdisc",
+        (
+            r"\bcoverdisc\b",
+            r"\bcover disc\b",
+            r"\bmagazine\b",
+            r"\bopm\b",
+            r"\boxm\b",
+            r"\bjampack\b",
+            r"\bsampler disc\b",
+            r"\binteractive cd sampler\b",
+            r"\bplaystation underground\b",
+        ),
+    ),
+    (
+        "pure educational software",
+        (
+            r"\btyping tutor\b",
+            r"\btyping instructor\b",
+            r"\bmavis beacon\b",
+            r"\bflashcards\b",
+            r"\bstudy guide\b",
+            r"\bexam prep\b",
+            r"\btest prep\b",
+            r"\bsat prep\b",
+            r"\blanguage course\b",
+            r"\bberlitz\b",
+            r"\bmy (?:spanish|french|japanese|chinese|german) coach\b",
+            r"\blearn (?:spanish|french|japanese|german|italian|english)\b",
+            r"\bdriving test\b",
+            r"\btheory test\b",
+            r"\bhomework helper\b",
+            r"\bcourseware\b",
+        ),
+    ),
+)
+
+
+def detect_non_game_content(filename: str) -> Optional[str]:
+    """Return non-game category if `filename` is non-game content (edutainment is allowed)."""
+    norm = _normalize_text(Path(filename).stem)
+    if not norm:
+        return None
+    for allow_pat in _EDUTAINMENT_ALLOW_PATTERNS:
+        if re.search(allow_pat, norm):
+            return None
+    for category, patterns in _NON_GAME_RULES:
+        for pat in patterns:
+            if re.search(pat, norm):
+                return category
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Dry-Run Sort Plan & Execution
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SortPlanItem:
+    source: Path
+    destination: Optional[Path]
+    action: str  # "move" | "move_conflict" | "skip_duplicate" | "skip_better_on_pc" | "flag_non_game" | "create_m3u"
+    rule: str
+    subfolder: str = ""
+    system_id: str = ""
+    flagged: bool = False
+    flag_reason: str = ""
+    sha256: str = ""
+    m3u_content: str = ""
+    user_choice: str = ""  # Optional user override: "sort" | "skip" | "recycle"
+
+
+@dataclass
+class SortPlan:
+    rom_root: Path
+    system_id: str
+    items: list[SortPlanItem] = field(default_factory=list)
+
+
+@dataclass
+class SortExecutionResult:
+    manifest_path: Optional[Path]
+    batch_timestamp: str
+    moved: int = 0
+    m3u_created: int = 0
+    recycled: int = 0
+    skipped: int = 0
+    conflicts_kept: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
+@dataclass
+class UndoResult:
+    manifest_path: Optional[Path]
+    batch_timestamp: str = ""
+    restored_moves: int = 0
+    recycled_m3u: int = 0
+    recycled_notes: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def _collect_candidate_files(target: Path) -> list[Path]:
+    target = Path(target)
+    if target.is_file():
+        return [target]
+    if not target.is_dir():
+        return []
+    files: list[Path] = []
+    for f in sorted(target.rglob("*")):
+        if f.is_file():
+            files.append(f)
+    return files
+
+
+def _resolve_conflict_destination(src: Path, dest: Path) -> tuple[Path, str, str, str]:
+    """
+    Never overwrite:
+      - If dest does not exist: (dest, "move", src_sha, "")
+      - If dest exists with same SHA-256: (dest, "skip_duplicate", src_sha, "Duplicate (identical SHA-256)")
+      - If dest exists with different SHA-256: keep both with conflict suffix and flag.
+    """
+    src_sha = sha256_file(src)
+    if not dest.exists():
+        return dest, "move", src_sha, ""
+
+    dest_sha = sha256_file(dest)
+    if src_sha == dest_sha:
+        return dest, "skip_duplicate", src_sha, "Same name & identical SHA-256 — skipped"
+
+    short = src_sha[:8]
+    candidate = dest.with_name(f"{dest.stem} [conflict-{short}]{dest.suffix}")
+    counter = 2
+    while candidate.exists():
+        candidate = dest.with_name(f"{dest.stem} [conflict-{short}-{counter}]{dest.suffix}")
+        counter += 1
+    return (
+        candidate,
+        "move_conflict",
+        src_sha,
+        f"Hash conflict with existing '{dest.name}' — kept both as '{candidate.name}'",
+    )
+
+
+def build_sort_plan(
+    target: Path,
+    rom_root: Path,
+    system_id: str,
+    better_on_pc_list: Iterable[str] = DEFAULT_BETTER_ON_PC_TITLES,
+    audit_passed: bool = True,
+) -> SortPlan:
+    """
+    Build a dry-run SortPlan for `target` without touching the filesystem.
+    Enforces audit_passed gate and media junction protection.
+    """
+    if not audit_passed:
+        raise AuditNotVerifiedError(
+            "Only files that passed the security audit (verdict PASS) can be sorted into the library."
+        )
+
+    norm_sys = (system_id or "").strip().lower()
+    if not norm_sys:
+        norm_sys = detect_system_for_path(Path(target))
+    if not norm_sys:
+        raise ValueError("Could not detect target system. Choose a system from the override dropdown.")
+    if norm_sys in FORBIDDEN_SUBDIRS or "/" in norm_sys or "\\" in norm_sys or ".." in norm_sys:
+        raise ValueError(f"Invalid system folder name: {norm_sys}")
+
+    rom_root = Path(rom_root)
+    files = _collect_candidate_files(Path(target))
+    plan = SortPlan(rom_root=rom_root, system_id=norm_sys)
+
+    # First pass: classify each file and group potential multi-disc sets
+    preliminary: list[tuple[Path, TagClassification, Optional[str], Optional[str], Optional[str]]] = []
+    disc_groups: dict[tuple[str, str], list[Path]] = {}
+
+    for fp in files:
+        tag_cls = classify_rom_tags(fp.name)
+        bpc_match = match_better_on_pc(fp.name, better_on_pc_list)
+        non_game_cat = detect_non_game_content(fp.name)
+        disc_title, _ = extract_disc_info(fp.name)
+        preliminary.append((fp, tag_cls, bpc_match, non_game_cat, disc_title))
+        if disc_title and not bpc_match and not non_game_cat:
+            disc_groups.setdefault((tag_cls.subfolder, disc_title), []).append(fp)
+
+    # Multi-disc sets: >= 2 discs sharing (subfolder, base_title), never for 3do
+    pending_m3u: list[SortPlanItem] = []
+    m3u_created_groups: set[tuple[str, str]] = set()
+    sys_dir = rom_root / norm_sys
+
+    for fp, tag_cls, bpc_match, non_game_cat, disc_title in preliminary:
+        if tag_cls.subfolder.lower() in FORBIDDEN_SUBDIRS:
+            raise MediaJunctionProtectedError(f"Forbidden subfolder name: {tag_cls.subfolder}")
+
+        base_dir = sys_dir / tag_cls.subfolder if tag_cls.subfolder else sys_dir
+        is_multidisc = (
+            norm_sys not in NO_M3U_SYSTEMS
+            and disc_title is not None
+            and len(disc_groups.get((tag_cls.subfolder, disc_title), [])) >= 2
+        )
+
+        if is_multidisc and disc_title is not None:
+            dest_dir = base_dir / disc_title
+        else:
+            dest_dir = base_dir
+
+        intended_dest = dest_dir / fp.name
+        assert_not_media_path(rom_root, norm_sys, intended_dest)
+
+        if bpc_match:
+            plan.items.append(
+                SortPlanItem(
+                    source=fp,
+                    destination=intended_dest,
+                    action="skip_better_on_pc",
+                    rule=f"Better on PC ({bpc_match}) — not sorted",
+                    subfolder=tag_cls.subfolder,
+                    system_id=norm_sys,
+                    flagged=True,
+                    flag_reason=f"Better on PC: {bpc_match}",
+                    user_choice="skip",
+                )
+            )
+            continue
+
+        if non_game_cat:
+            plan.items.append(
+                SortPlanItem(
+                    source=fp,
+                    destination=intended_dest,
+                    action="flag_non_game",
+                    rule=f"Non-game content ({non_game_cat}) — offered for Recycle Bin",
+                    subfolder=tag_cls.subfolder,
+                    system_id=norm_sys,
+                    flagged=True,
+                    flag_reason=f"Non-game: {non_game_cat}",
+                    user_choice="recycle",
+                )
+            )
+            continue
+
+        resolved_dest, action, src_sha, conflict_reason = _resolve_conflict_destination(fp, intended_dest)
+        assert_not_media_path(rom_root, norm_sys, resolved_dest)
+
+        rule_txt = tag_cls.rule_label
+        if is_multidisc and disc_title is not None:
+            rule_txt = f"{rule_txt} (multi-disc set -> {disc_title}/)"
+        elif norm_sys in NO_M3U_SYSTEMS and disc_title is not None:
+            rule_txt = f"{rule_txt} (flat 3DO disc — no .m3u)"
+        if conflict_reason:
+            rule_txt = f"{rule_txt} · {conflict_reason}"
+
+        plan.items.append(
+            SortPlanItem(
+                source=fp,
+                destination=resolved_dest,
+                action=action,
+                rule=rule_txt,
+                subfolder=tag_cls.subfolder,
+                system_id=norm_sys,
+                flagged=(action == "move_conflict"),
+                flag_reason=conflict_reason,
+                sha256=src_sha,
+                user_choice="skip" if action == "skip_duplicate" else "sort",
+            )
+        )
+
+        # Queue .m3u playlist creation once per multi-disc group (never for 3do)
+        if is_multidisc and disc_title is not None:
+            group_key = (tag_cls.subfolder, disc_title)
+            if group_key not in m3u_created_groups:
+                m3u_created_groups.add(group_key)
+                group_files = disc_groups[group_key]
+                m3u_dest = (base_dir / disc_title) / f"{disc_title}.m3u"
+                assert_not_media_path(rom_root, norm_sys, m3u_dest)
+                m3u_body = build_m3u_content([gf.name for gf in group_files])
+                pending_m3u.append(
+                    SortPlanItem(
+                        source=fp.parent,
+                        destination=m3u_dest,
+                        action="create_m3u",
+                        rule=f"Build multi-disc playlist ({len(group_files)} discs)",
+                        subfolder=tag_cls.subfolder,
+                        system_id=norm_sys,
+                        sha256=hashlib.sha256(m3u_body.encode("utf-8")).hexdigest(),
+                        m3u_content=m3u_body,
+                        user_choice="sort",
+                    )
+                )
+
+    plan.items.extend(pending_m3u)
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Manifest CSV Writing & Undo Replay
+# ---------------------------------------------------------------------------
+
+def get_manifest_path(manifest_dir: Path, now: Optional[datetime] = None) -> Path:
+    dt = now or datetime.now(timezone.utc)
+    return Path(manifest_dir) / f"{MANIFEST_FILENAME_PREFIX}{dt.strftime('%Y%m%d')}.csv"
+
+
+def append_manifest_row(
+    manifest_path: Path,
+    timestamp: str,
+    action: str,
+    source: str,
+    destination: str,
+    sha256: str,
+) -> None:
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    need_header = not manifest_path.exists() or manifest_path.stat().st_size == 0
+    with open(manifest_path, "a", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        if need_header:
+            writer.writerow(MANIFEST_COLUMNS)
+        writer.writerow([timestamp, action, source, destination, sha256])
+
+
+def execute_sort_plan(
+    plan: SortPlan,
+    manifest_dir: Path = Path(DEFAULT_MANIFEST_DIR),
+    recycle_fn: Callable[[Path], None] = send_to_recycle_bin,
+    now: Optional[datetime] = None,
+) -> SortExecutionResult:
+    """Execute a reviewed SortPlan, logging every move/m3u/recycle to the manifest CSV."""
+    dt = now or datetime.now(timezone.utc)
+    batch_ts = dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    manifest_path = get_manifest_path(Path(manifest_dir), now=dt)
+    result = SortExecutionResult(manifest_path=manifest_path, batch_timestamp=batch_ts)
+
+    for item in plan.items:
+        choice = (item.user_choice or "").strip().lower()
+
+        # Respect user's explicit per-row override (skip / recycle / sort)
+        if choice == "skip" or (not choice and item.action in ("skip_duplicate", "skip_better_on_pc")):
+            result.skipped += 1
+            continue
+
+        if choice == "recycle":
+            if item.action == "create_m3u":
+                result.skipped += 1
+                continue
+            try:
+                digest = item.sha256 or (sha256_file(item.source) if item.source.is_file() else "")
+                recycle_fn(item.source)
+                append_manifest_row(manifest_path, batch_ts, "recycle", str(item.source), "", digest)
+                result.recycled += 1
+            except Exception as exc:
+                result.errors.append(f"Recycle failed for {item.source.name}: {exc}")
+            continue
+
+        if item.action == "create_m3u":
+            if item.destination is None:
+                continue
+            try:
+                assert_not_media_path(plan.rom_root, plan.system_id, item.destination)
+                if item.destination.exists():
+                    existing_sha = sha256_file(item.destination)
+                    if existing_sha == item.sha256:
+                        result.skipped += 1
+                        continue
+                    short = item.sha256[:8]
+                    item.destination = item.destination.with_name(f"{item.destination.stem} [conflict-{short}].m3u")
+                    result.conflicts_kept += 1
+                item.destination.parent.mkdir(parents=True, exist_ok=True)
+                item.destination.write_text(item.m3u_content, encoding="utf-8")
+                append_manifest_row(
+                    manifest_path,
+                    batch_ts,
+                    "create_m3u",
+                    "",
+                    str(item.destination),
+                    item.sha256,
+                )
+                result.m3u_created += 1
+            except Exception as exc:
+                result.errors.append(f"Failed creating {item.destination}: {exc}")
+            continue
+
+        # Standard move or conflict-safe move (or user chose "sort" on a flagged item)
+        if item.destination is None:
+            result.skipped += 1
+            continue
+        try:
+            assert_not_media_path(plan.rom_root, plan.system_id, item.destination)
+            # Re-verify conflict right before moving so we never overwrite even if disk state changed
+            final_dest, resolved_action, src_sha, _ = _resolve_conflict_destination(item.source, item.destination)
+            assert_not_media_path(plan.rom_root, plan.system_id, final_dest)
+            if resolved_action == "skip_duplicate":
+                result.skipped += 1
+                continue
+
+            final_dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(item.source), str(final_dest))
+            append_manifest_row(
+                manifest_path,
+                batch_ts,
+                "move",
+                str(item.source),
+                str(final_dest),
+                src_sha,
+            )
+            result.moved += 1
+            if resolved_action == "move_conflict" or item.action == "move_conflict":
+                result.conflicts_kept += 1
+        except Exception as exc:
+            result.errors.append(f"Move failed for {item.source.name}: {exc}")
+
+    return result
+
+
+def find_latest_manifest(manifest_dir: Path) -> Optional[Path]:
+    mdir = Path(manifest_dir)
+    if not mdir.is_dir():
+        return None
+    candidates = sorted(mdir.glob(f"{MANIFEST_FILENAME_PREFIX}*.csv"), reverse=True)
+    return candidates[0] if candidates else None
+
+
+def undo_last_sort(
+    manifest_dir: Path = Path(DEFAULT_MANIFEST_DIR),
+    manifest_path: Optional[Path] = None,
+    recycle_fn: Callable[[Path], None] = send_to_recycle_bin,
+) -> UndoResult:
+    """Replay the most recent non-undone sort batch in the manifest CSV in reverse order."""
+    target_manifest = Path(manifest_path) if manifest_path is not None else find_latest_manifest(Path(manifest_dir))
+    if target_manifest is None or not target_manifest.is_file():
+        return UndoResult(manifest_path=None, errors=["No sort manifest CSV found to undo."])
+
+    rows: list[dict[str, str]] = []
+    with open(target_manifest, "r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            rows.append(dict(row))
+
+    if not rows:
+        return UndoResult(manifest_path=target_manifest, errors=["Manifest CSV is empty."])
+
+    undone_batches = {
+        r.get("destination", "").strip()
+        for r in rows
+        if r.get("action") == "undo_batch"
+    }
+
+    # Find the latest batch timestamp that hasn't already been undone
+    last_ts = ""
+    for row in reversed(rows):
+        act = row.get("action", "")
+        ts = row.get("timestamp", "").strip()
+        if act in ("move", "create_m3u", "recycle") and ts and ts not in undone_batches:
+            last_ts = ts
+            break
+
+    if not last_ts:
+        return UndoResult(
+            manifest_path=target_manifest,
+            errors=["No remaining sort batches to undo in the latest manifest."],
+        )
+
+    batch_rows = [
+        r for r in rows
+        if r.get("timestamp", "").strip() == last_ts and r.get("action") in ("move", "create_m3u", "recycle")
+    ]
+
+    undo_res = UndoResult(manifest_path=target_manifest, batch_timestamp=last_ts)
+    undo_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    for row in reversed(batch_rows):
+        act = row.get("action", "")
+        src = Path(row["source"]) if row.get("source") else None
+        dst = Path(row["destination"]) if row.get("destination") else None
+
+        if act == "create_m3u" and dst is not None:
+            try:
+                if dst.exists():
+                    recycle_fn(dst)
+                    undo_res.recycled_m3u += 1
+                    # Clean up empty parent folder if all discs are moved back afterwards
+            except Exception as exc:
+                undo_res.errors.append(f"Could not recycle generated playlist {dst}: {exc}")
+
+        elif act == "move" and src is not None and dst is not None:
+            try:
+                if not dst.exists():
+                    undo_res.errors.append(f"Cannot undo move; file missing at destination: {dst}")
+                    continue
+                if src.exists():
+                    undo_res.errors.append(f"Refused to overwrite existing file at original path: {src}")
+                    continue
+                src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dst), str(src))
+                undo_res.restored_moves += 1
+                # Remove now-empty per-game multi-disc folder if applicable (never delete non-empty dirs)
+                try:
+                    if dst.parent.exists() and not any(dst.parent.iterdir()):
+                        dst.parent.rmdir()
+                except OSError:
+                    pass
+            except Exception as exc:
+                undo_res.errors.append(f"Failed to restore {dst} -> {src}: {exc}")
+
+        elif act == "recycle" and src is not None:
+            undo_res.recycled_notes.append(
+                f"'{src.name}' was sent to the Windows Recycle Bin (restore it from the Recycle Bin)."
+            )
+
+    append_manifest_row(target_manifest, undo_ts, "undo_batch", "", last_ts, "")
+    return undo_res

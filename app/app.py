@@ -68,6 +68,19 @@ from app_paths import (
     is_portable_mode,
 )
 from downloader import DownloadAndAuditWorker, StandaloneAuditWorker, find_7z_executable
+from library_sorter import (
+    DEFAULT_BETTER_ON_PC_TITLES,
+    DEFAULT_MANIFEST_DIR,
+    DEFAULT_ROM_ROOT,
+    SORTABLE_SYSTEMS,
+    SortExecutionResult,
+    SortPlan,
+    build_sort_plan,
+    detect_system_for_path,
+    execute_sort_plan,
+    send_to_recycle_bin,
+    undo_last_sort,
+)
 from scraper import ScrapedItem, UniversalGameScraper
 from security_audit import AuditFinding, AuditReport, GameSecurityAuditor
 from site_profiles import (
@@ -606,6 +619,187 @@ class UpdateDialog(QDialog):
         super().closeEvent(event)
 
 
+class SortPreviewDialog(QDialog):
+    """Dry-run preview table shown before anything moves into roms\\<system>."""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        target: Path,
+        rom_root: Path,
+        manifest_dir: Path,
+        better_on_pc_list: list[str],
+        initial_system: str = "",
+        app_icon: Optional[QIcon] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.target = Path(target)
+        self.rom_root = Path(rom_root)
+        self.manifest_dir = Path(manifest_dir)
+        self.better_on_pc_list = list(better_on_pc_list)
+        self.plan: Optional[SortPlan] = None
+        self.exec_result: Optional[SortExecutionResult] = None
+        self._row_combos: list[tuple[int, QComboBox]] = []
+
+        self.setWindowTitle(f"Sort into Library (Dry-Run Preview) — {self.target.name}")
+        self.setMinimumSize(860, 520)
+        if app_icon and not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
+
+        top_info = QLabel(
+            f"Source: {self.target}\n"
+            f"ROM Root: {self.rom_root} (protected media junctions are never touched; deletes go to Recycle Bin only)"
+        )
+        top_info.setObjectName("mutedLabel")
+        top_info.setWordWrap(True)
+        root.addWidget(top_info)
+
+        sys_row = QHBoxLayout()
+        sys_row.setSpacing(8)
+        sys_row.addWidget(QLabel("Target System:"))
+        self.sys_combo = QComboBox()
+        self.sys_combo.setMinimumWidth(260)
+        for sid, label in SORTABLE_SYSTEMS:
+            self.sys_combo.addItem(label, sid)
+
+        detected = initial_system or detect_system_for_path(self.target)
+        if detected:
+            idx = self.sys_combo.findData(detected)
+            if idx >= 0:
+                self.sys_combo.setCurrentIndex(idx)
+            else:
+                self.sys_combo.addItem(f"{detected} ({detected})", detected)
+                self.sys_combo.setCurrentIndex(self.sys_combo.count() - 1)
+        self.sys_combo.currentIndexChanged.connect(self._rebuild_plan)
+        sys_row.addWidget(self.sys_combo)
+        sys_row.addStretch(1)
+        self.summary_lbl = QLabel("")
+        self.summary_lbl.setObjectName("mutedLabel")
+        sys_row.addWidget(self.summary_lbl)
+        root.addLayout(sys_row)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Source", "Destination", "Rule Applied", "Action"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.table.setColumnWidth(0, 210)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(36)
+        root.addWidget(self.table, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setCursor(Qt.PointingHandCursor)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.apply_btn = QPushButton("Apply Sort")
+        self.apply_btn.setObjectName("successBtn")
+        self.apply_btn.setCursor(Qt.PointingHandCursor)
+        self.apply_btn.clicked.connect(self._apply_sort)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.apply_btn)
+        root.addLayout(btn_row)
+
+        self._rebuild_plan()
+
+    def _rebuild_plan(self) -> None:
+        sys_id = str(self.sys_combo.currentData() or "")
+        self._row_combos.clear()
+        try:
+            self.plan = build_sort_plan(
+                target=self.target,
+                rom_root=self.rom_root,
+                system_id=sys_id,
+                better_on_pc_list=self.better_on_pc_list,
+                audit_passed=True,
+            )
+        except Exception as exc:
+            self.plan = None
+            self.table.setRowCount(0)
+            self.summary_lbl.setText(f"Plan error: {exc}")
+            self.apply_btn.setEnabled(False)
+            return
+
+        items = self.plan.items
+        self.table.setRowCount(len(items))
+        for r, item in enumerate(items):
+            src_txt = "(generated playlist)" if item.action == "create_m3u" else item.source.name
+            dst_txt = str(item.destination) if item.destination else "—"
+            src_cell = QTableWidgetItem(src_txt)
+            src_cell.setToolTip(str(item.source))
+            dst_cell = QTableWidgetItem(dst_txt)
+            dst_cell.setToolTip(dst_txt)
+            rule_cell = QTableWidgetItem(item.rule)
+            rule_cell.setToolTip(item.rule)
+
+            self.table.setItem(r, 0, src_cell)
+            self.table.setItem(r, 1, dst_cell)
+            self.table.setItem(r, 2, rule_cell)
+
+            combo = QComboBox()
+            if item.action == "skip_duplicate":
+                combo.addItem("Skip (Duplicate)", "skip")
+                combo.setEnabled(False)
+            elif item.action == "create_m3u":
+                combo.addItem("Create .m3u", "sort")
+                combo.addItem("Skip", "skip")
+            elif item.action == "skip_better_on_pc":
+                combo.addItem("Skip (Better on PC)", "skip")
+                combo.addItem("Sort Anyway", "sort")
+                combo.addItem("Recycle Bin", "recycle")
+            elif item.action == "flag_non_game":
+                combo.addItem("Recycle Bin", "recycle")
+                combo.addItem("Skip", "skip")
+                combo.addItem("Sort Anyway", "sort")
+            else:
+                combo.addItem("Sort", "sort")
+                combo.addItem("Skip", "skip")
+                combo.addItem("Recycle Bin", "recycle")
+
+            choice_idx = combo.findData(item.user_choice)
+            if choice_idx >= 0:
+                combo.setCurrentIndex(choice_idx)
+            combo.currentIndexChanged.connect(lambda _idx, row=r, cb=combo: self._on_choice_changed(row, cb))
+            self.table.setCellWidget(r, 3, combo)
+            self._row_combos.append((r, combo))
+
+        self.apply_btn.setEnabled(bool(items))
+        self._refresh_summary()
+
+    def _on_choice_changed(self, row: int, combo: QComboBox) -> None:
+        if self.plan and 0 <= row < len(self.plan.items):
+            self.plan.items[row].user_choice = str(combo.currentData() or "skip")
+            self._refresh_summary()
+
+    def _refresh_summary(self) -> None:
+        if not self.plan:
+            return
+        sort_cnt = sum(1 for it in self.plan.items if it.user_choice == "sort" and it.action != "create_m3u")
+        m3u_cnt = sum(1 for it in self.plan.items if it.user_choice == "sort" and it.action == "create_m3u")
+        rec_cnt = sum(1 for it in self.plan.items if it.user_choice == "recycle")
+        skip_cnt = sum(1 for it in self.plan.items if it.user_choice == "skip")
+        self.summary_lbl.setText(
+            f"Preview: {sort_cnt} move · {m3u_cnt} .m3u · {rec_cnt} recycle · {skip_cnt} skip"
+        )
+
+    def _apply_sort(self) -> None:
+        if not self.plan:
+            return
+        self.exec_result = execute_sort_plan(self.plan, manifest_dir=self.manifest_dir)
+        self.accept()
+
+
 class GameVaultScoutWindow(QMainWindow):
     def __init__(self, initial_audit_path: Optional[str] = None, persist_state: bool = True) -> None:
         super().__init__()
@@ -638,6 +832,7 @@ class GameVaultScoutWindow(QMainWindow):
         self.audit_worker: Optional[StandaloneAuditWorker] = None
         self.update_check_worker: Optional[UpdateCheckWorker] = None
         self._latest_update_info: Optional[UpdateInfo] = None
+        self._verified_audit_paths: dict[str, str] = {}
         self.tray_icon: Optional[QSystemTrayIcon] = None
 
         self._quarantine_entries: list[VaultEntry] = []
@@ -812,6 +1007,7 @@ class GameVaultScoutWindow(QMainWindow):
         self.re_audit_btn.setIcon(get_icon("refresh", p.text_primary, 14))
         self.clean_junk_btn.setIcon(get_icon("broom", p.text_primary, 15))
         self.approve_move_btn.setIcon(get_icon("check", "#ffffff", 15))
+        self.audit_sort_btn.setIcon(get_icon("arrow_right", "#ffffff", 15))
         self.nuke_btn.setIcon(get_icon("trash", "#ffffff", 15))
 
         if self.last_report is not None:
@@ -826,6 +1022,8 @@ class GameVaultScoutWindow(QMainWindow):
         self.vault_open_lib_btn.setIcon(get_icon("folder", p.text_primary, 14))
         self.vault_empty_state.apply_palette(p)
         self.vault_audit_btn.setIcon(get_icon("shield", "#ffffff", 15))
+        self.vault_sort_btn.setIcon(get_icon("arrow_right", "#ffffff", 15))
+        self.vault_undo_sort_btn.setIcon(get_icon("refresh", p.text_primary, 15))
         self.vault_open_btn.setIcon(get_icon("external_link", p.text_primary, 15))
         self.vault_delete_btn.setIcon(get_icon("trash", "#ffffff", 15))
 
@@ -1064,6 +1262,10 @@ class GameVaultScoutWindow(QMainWindow):
             "auto_check_updates": True,
             "skipped_update_version": "",
             "site_profiles": {},
+            "rom_root": DEFAULT_ROM_ROOT,
+            "sort_manifest_dir": DEFAULT_MANIFEST_DIR,
+            "auto_sort_verified": False,
+            "better_on_pc_list": list(DEFAULT_BETTER_ON_PC_TITLES),
             "theme_mode": "system",
             "window_width": 1240,
             "window_height": 800,
@@ -1101,6 +1303,12 @@ class GameVaultScoutWindow(QMainWindow):
         self.config["auto_extract"] = self.extract_chk.isChecked()
         self.config["desktop_notifications"] = self.notify_chk.isChecked()
         self.config["auto_check_updates"] = self.auto_update_chk.isChecked()
+        self.config["rom_root"] = self.rom_root_input.text().strip() or DEFAULT_ROM_ROOT
+        self.config["sort_manifest_dir"] = self.manifest_dir_input.text().strip() or DEFAULT_MANIFEST_DIR
+        self.config["auto_sort_verified"] = self.auto_sort_chk.isChecked()
+        self.config["better_on_pc_list"] = [
+            ln.strip() for ln in self.better_on_pc_edit.toPlainText().splitlines() if ln.strip()
+        ]
         self.config["theme_mode"] = self._theme_mode
         self._write_config_file()
         self._refresh_vault_view(silent=True)
@@ -1501,13 +1709,19 @@ class GameVaultScoutWindow(QMainWindow):
         self.approve_move_btn.setCursor(Qt.PointingHandCursor)
         self.approve_move_btn.clicked.connect(self._approve_and_move)
 
-        self.nuke_btn = QPushButton("Delete Target")
+        self.audit_sort_btn = QPushButton("Sort into Library...")
+        self.audit_sort_btn.setObjectName("primaryBtn")
+        self.audit_sort_btn.setCursor(Qt.PointingHandCursor)
+        self.audit_sort_btn.clicked.connect(self._sort_audited_target)
+
+        self.nuke_btn = QPushButton("Recycle Target")
         self.nuke_btn.setObjectName("dangerBtn")
         self.nuke_btn.setCursor(Qt.PointingHandCursor)
         self.nuke_btn.clicked.connect(self._delete_audited_target)
 
         act_row.addWidget(self.clean_junk_btn)
         act_row.addWidget(self.approve_move_btn)
+        act_row.addWidget(self.audit_sort_btn)
         act_row.addStretch(1)
         act_row.addWidget(self.nuke_btn)
         rv_layout.addLayout(act_row)
@@ -1648,16 +1862,27 @@ class GameVaultScoutWindow(QMainWindow):
         self.vault_audit_btn.setCursor(Qt.PointingHandCursor)
         self.vault_audit_btn.clicked.connect(self._audit_selected_vault_item)
 
+        self.vault_sort_btn = QPushButton("Sort into Library...")
+        self.vault_sort_btn.setObjectName("successBtn")
+        self.vault_sort_btn.setCursor(Qt.PointingHandCursor)
+        self.vault_sort_btn.clicked.connect(self._sort_selected_vault_item)
+
+        self.vault_undo_sort_btn = QPushButton("Undo Last Sort")
+        self.vault_undo_sort_btn.setCursor(Qt.PointingHandCursor)
+        self.vault_undo_sort_btn.clicked.connect(self._undo_last_sort)
+
         self.vault_open_btn = QPushButton("Open in Explorer")
         self.vault_open_btn.setCursor(Qt.PointingHandCursor)
         self.vault_open_btn.clicked.connect(self._open_selected_vault_item)
 
-        self.vault_delete_btn = QPushButton("Delete Selected")
+        self.vault_delete_btn = QPushButton("Recycle Selected")
         self.vault_delete_btn.setObjectName("dangerBtn")
         self.vault_delete_btn.setCursor(Qt.PointingHandCursor)
         self.vault_delete_btn.clicked.connect(self._delete_selected_vault_item)
 
         v_actions.addWidget(self.vault_audit_btn)
+        v_actions.addWidget(self.vault_sort_btn)
+        v_actions.addWidget(self.vault_undo_sort_btn)
         v_actions.addWidget(self.vault_open_btn)
         v_actions.addStretch(1)
         v_actions.addWidget(self.vault_delete_btn)
@@ -1771,6 +1996,81 @@ class GameVaultScoutWindow(QMainWindow):
         pl.addWidget(quar_lbl)
         pl.addLayout(quar_row)
         sw_layout.addWidget(path_sec)
+
+        # Section 2b: Library Sorting Rules
+        sort_sec = QFrame()
+        sort_sec.setObjectName("settingSection")
+        sort_sec.setMaximumWidth(860)
+        srl = QVBoxLayout(sort_sec)
+        srl.setContentsMargins(16, 12, 16, 12)
+        srl.setSpacing(7)
+        sr_title = QLabel("Library Sorting")
+        sr_title.setObjectName("sectionTitle")
+        sr_sub = QLabel(
+            "Sort audit-verified downloads into <ROM root>\\<system> using No-Intro/Redump rules. "
+            "Never writes into roms\\<system>\\media; deletions use Recycle Bin only."
+        )
+        sr_sub.setObjectName("mutedLabel")
+        sr_sub.setWordWrap(True)
+        srl.addWidget(sr_title)
+        srl.addWidget(sr_sub)
+
+        rom_lbl = QLabel("ROM Root Folder (default: C:\\Emulation\\roms)")
+        rom_lbl.setObjectName("mutedLabel")
+        self.rom_root_input = QLineEdit(str(self.config.get("rom_root") or DEFAULT_ROM_ROOT))
+        rom_row = QHBoxLayout()
+        rom_row.setSpacing(8)
+        self.rom_browse_btn = QPushButton("Browse...")
+        self.rom_browse_btn.setCursor(Qt.PointingHandCursor)
+        self.rom_browse_btn.clicked.connect(lambda: self._browse_dir_into(self.rom_root_input, "Select ROM Root Folder"))
+        rom_row.addWidget(self.rom_root_input, 1)
+        rom_row.addWidget(self.rom_browse_btn)
+
+        man_lbl = QLabel("Sort Manifest CSV Folder (default: C:\\Emulation\\tools)")
+        man_lbl.setObjectName("mutedLabel")
+        self.manifest_dir_input = QLineEdit(str(self.config.get("sort_manifest_dir") or DEFAULT_MANIFEST_DIR))
+        man_row = QHBoxLayout()
+        man_row.setSpacing(8)
+        self.manifest_browse_btn = QPushButton("Browse...")
+        self.manifest_browse_btn.setCursor(Qt.PointingHandCursor)
+        self.manifest_browse_btn.clicked.connect(
+            lambda: self._browse_dir_into(self.manifest_dir_input, "Select Manifest Folder")
+        )
+        man_row.addWidget(self.manifest_dir_input, 1)
+        man_row.addWidget(self.manifest_browse_btn)
+
+        self.auto_sort_chk = QCheckBox(
+            "Auto-sort after verified download (opens dry-run preview automatically when audit verdict is PASS)"
+        )
+        self.auto_sort_chk.setChecked(bool(self.config.get("auto_sort_verified", False)))
+
+        bpc_lbl = QLabel('"Better on PC" Skip List (one title per line — flagged and not sorted by default)')
+        bpc_lbl.setObjectName("mutedLabel")
+        bpc_items = list(self.config.get("better_on_pc_list") or DEFAULT_BETTER_ON_PC_TITLES)
+        self.better_on_pc_edit = QPlainTextEdit("\n".join(bpc_items))
+        self.better_on_pc_edit.setMaximumHeight(110)
+
+        sr_btns = QHBoxLayout()
+        sr_btns.setSpacing(8)
+        self.reset_bpc_btn = QPushButton("Reset Seed List")
+        self.reset_bpc_btn.setCursor(Qt.PointingHandCursor)
+        self.reset_bpc_btn.clicked.connect(self._reset_better_on_pc_seed)
+        self.settings_undo_sort_btn = QPushButton("Undo Last Sort")
+        self.settings_undo_sort_btn.setCursor(Qt.PointingHandCursor)
+        self.settings_undo_sort_btn.clicked.connect(self._undo_last_sort)
+        sr_btns.addWidget(self.reset_bpc_btn)
+        sr_btns.addWidget(self.settings_undo_sort_btn)
+        sr_btns.addStretch(1)
+
+        srl.addWidget(rom_lbl)
+        srl.addLayout(rom_row)
+        srl.addWidget(man_lbl)
+        srl.addLayout(man_row)
+        srl.addWidget(self.auto_sort_chk)
+        srl.addWidget(bpc_lbl)
+        srl.addWidget(self.better_on_pc_edit)
+        srl.addLayout(sr_btns)
+        sw_layout.addWidget(sort_sec)
 
         # Section 3: Security & Extraction
         sec_sec = QFrame()
@@ -2681,6 +2981,8 @@ class GameVaultScoutWindow(QMainWindow):
             f"{APP_NAME} — Audit {report.verdict}",
             f"{report.target_path.name}: {report.structure_matched or report.verdict}",
         )
+        if report.verdict == "PASS" and bool(self.config.get("auto_sort_verified", False)):
+            self._open_sort_preview(report.target_path, initial_system=report.system_id)
 
     def _on_dl_failed(self, err: str) -> None:
         self.download_banner.finish()
@@ -2759,6 +3061,8 @@ class GameVaultScoutWindow(QMainWindow):
 
     def _display_audit_report(self, report: AuditReport) -> None:
         self.last_report = report
+        if report.verdict == "PASS":
+            self._verified_audit_paths[str(report.target_path.resolve())] = report.system_id
         self.audit_path_input.setText(str(report.target_path))
         self.audit_path_input.setCursorPosition(0)
         self.audit_path_input.setToolTip(str(report.target_path))
@@ -2831,6 +3135,7 @@ class GameVaultScoutWindow(QMainWindow):
         self.clean_junk_btn.setText(f"Clean Junk Files ({junk_cnt})" if junk_cnt else "Clean Junk Files")
         self.clean_junk_btn.setEnabled(has_rep and junk_cnt > 0)
         self.approve_move_btn.setEnabled(has_rep)
+        self.audit_sort_btn.setEnabled(has_rep and rep is not None and rep.verdict == "PASS")
         self.nuke_btn.setEnabled(has_rep)
 
     def _show_findings_context_menu(self, pos: QPoint) -> None:
@@ -2961,11 +3266,11 @@ class GameVaultScoutWindow(QMainWindow):
         for fp in self.last_report.junk_files:
             try:
                 if fp.exists():
-                    fp.unlink()
+                    send_to_recycle_bin(fp)
                     removed += 1
             except Exception:
                 pass
-        self.toast.show_toast(f"Deleted {removed} junk file(s) — click Re-Audit to refresh", tone="success")
+        self.toast.show_toast(f"Sent {removed} junk file(s) to Recycle Bin — click Re-Audit to refresh", tone="success")
 
     def _approve_and_move(self) -> None:
         if not self.last_report:
@@ -3022,26 +3327,111 @@ class GameVaultScoutWindow(QMainWindow):
         src = self.last_report.target_path
         ans = QMessageBox.question(
             self,
-            "Delete Folder/File",
-            f"Permanently delete:\n{src}?",
+            "Send to Recycle Bin",
+            f"Send to the Windows Recycle Bin:\n{src}?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if ans != QMessageBox.Yes:
             return
         try:
-            if src.is_dir():
-                shutil.rmtree(src)
-            elif src.exists():
-                src.unlink()
+            if src.exists():
+                send_to_recycle_bin(src)
             self.last_report = None
             self.findings_table.setRowCount(0)
             self.audit_content_stack.setCurrentIndex(0)
             self._update_auditor_action_states()
             self._refresh_vault_view(silent=True)
-            self.toast.show_toast("Deleted quarantined target", tone="info")
+            self.toast.show_toast("Sent quarantined target to Recycle Bin", tone="info")
         except Exception as exc:
-            QMessageBox.warning(self, "Delete Failed", str(exc))
+            QMessageBox.warning(self, "Recycle Failed", str(exc))
+
+    # ------------------------------------------------------------------
+    # Library Sorter Handlers (Dry-Run Preview & Undo)
+    # ------------------------------------------------------------------
+    def _reset_better_on_pc_seed(self) -> None:
+        self.better_on_pc_edit.setPlainText("\n".join(DEFAULT_BETTER_ON_PC_TITLES))
+        self.config["better_on_pc_list"] = list(DEFAULT_BETTER_ON_PC_TITLES)
+        self._write_config_file()
+        self.toast.show_toast('Reset "Better on PC" skip list to seed titles', tone="info")
+
+    def _current_better_on_pc_list(self) -> list[str]:
+        if hasattr(self, "better_on_pc_edit"):
+            return [ln.strip() for ln in self.better_on_pc_edit.toPlainText().splitlines() if ln.strip()]
+        return list(self.config.get("better_on_pc_list") or DEFAULT_BETTER_ON_PC_TITLES)
+
+    def _open_sort_preview(self, target: Path, initial_system: str = "") -> None:
+        rom_root = Path(self.rom_root_input.text().strip() or DEFAULT_ROM_ROOT)
+        manifest_dir = Path(self.manifest_dir_input.text().strip() or DEFAULT_MANIFEST_DIR)
+        dlg = SortPreviewDialog(
+            parent=self,
+            target=target,
+            rom_root=rom_root,
+            manifest_dir=manifest_dir,
+            better_on_pc_list=self._current_better_on_pc_list(),
+            initial_system=initial_system,
+            app_icon=self._app_icon,
+        )
+        if dlg.exec() == QDialog.Accepted and dlg.exec_result is not None:
+            res = dlg.exec_result
+            self._refresh_vault_view(silent=True)
+            msg = (
+                f"Sorted: {res.moved} moved, {res.m3u_created} .m3u, "
+                f"{res.recycled} recycled, {res.skipped} skipped"
+            )
+            if res.conflicts_kept:
+                msg += f" ({res.conflicts_kept} hash conflict(s) kept both)"
+            if res.errors:
+                QMessageBox.warning(self, "Sort Completed with Errors", msg + "\n\n" + "\n".join(res.errors))
+            else:
+                self.toast.show_toast(msg, tone="success")
+
+    def _sort_audited_target(self) -> None:
+        if not self.last_report or self.last_report.verdict != "PASS":
+            QMessageBox.warning(
+                self,
+                "Audit Verification Required",
+                "Only files that passed the security audit (verdict PASS) can be sorted into the library.",
+            )
+            return
+        self._open_sort_preview(self.last_report.target_path, initial_system=self.last_report.system_id)
+
+    def _sort_selected_vault_item(self) -> None:
+        entry = self._selected_vault_entry()
+        if not entry:
+            return
+        resolved = str(entry.path.resolve())
+        verified_sys = self._verified_audit_paths.get(resolved)
+        if verified_sys is None:
+            QMessageBox.information(
+                self,
+                "Audit Verification Required",
+                f"'{entry.name}' has not passed the security audit in this session.\n\n"
+                "Run 'Audit Selected' first — only files with verdict PASS can be sorted into the library.",
+            )
+            return
+        self._open_sort_preview(entry.path, initial_system=verified_sys)
+
+    def _undo_last_sort(self) -> None:
+        manifest_dir = Path(self.manifest_dir_input.text().strip() or DEFAULT_MANIFEST_DIR)
+        res = undo_last_sort(manifest_dir=manifest_dir)
+        self._refresh_vault_view(silent=True)
+        if res.errors and res.restored_moves == 0 and res.recycled_m3u == 0 and not res.recycled_notes:
+            QMessageBox.information(self, "Undo Last Sort", "\n".join(res.errors))
+            return
+        lines = [
+            f"Replayed batch {res.batch_timestamp}:",
+            f"  Restored moved files: {res.restored_moves}",
+            f"  Recycled generated .m3u files: {res.recycled_m3u}",
+        ]
+        if res.recycled_notes:
+            lines.append("")
+            lines.extend(res.recycled_notes)
+        if res.errors:
+            lines.append("\nNotes / Errors:")
+            lines.extend(res.errors)
+        QMessageBox.information(self, "Undo Last Sort Complete", "\n".join(lines))
+        self.toast.show_toast(f"Undid last sort ({res.restored_moves} restored)", tone="info")
 
     # ------------------------------------------------------------------
     # Vault & Quarantine Handlers
@@ -3193,6 +3583,7 @@ class GameVaultScoutWindow(QMainWindow):
     def _update_vault_action_states(self) -> None:
         has_sel = self._selected_vault_entry() is not None
         self.vault_audit_btn.setEnabled(has_sel)
+        self.vault_sort_btn.setEnabled(has_sel)
         self.vault_open_btn.setEnabled(has_sel)
         self.vault_delete_btn.setEnabled(has_sel)
 
@@ -3223,22 +3614,20 @@ class GameVaultScoutWindow(QMainWindow):
             return
         ans = QMessageBox.question(
             self,
-            "Delete Vault Item",
-            f"Permanently delete:\n{entry.path}?",
+            "Send to Recycle Bin",
+            f"Send to the Windows Recycle Bin:\n{entry.path}?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if ans != QMessageBox.Yes:
             return
         try:
-            if entry.path.is_dir():
-                shutil.rmtree(entry.path)
-            elif entry.path.exists():
-                entry.path.unlink()
+            if entry.path.exists():
+                send_to_recycle_bin(entry.path)
             self._refresh_vault_view(silent=True)
-            self.toast.show_toast(f"Deleted '{entry.name}'", tone="info")
+            self.toast.show_toast(f"Sent '{entry.name}' to Recycle Bin", tone="info")
         except Exception as exc:
-            QMessageBox.warning(self, "Delete Failed", str(exc))
+            QMessageBox.warning(self, "Recycle Failed", str(exc))
 
     # ------------------------------------------------------------------
     # Visual QA Demo Showcase Loader (--screenshot only)
