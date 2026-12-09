@@ -1,0 +1,113 @@
+schema_version: 1
+sources:
+  - id: internet_archive
+    name: Internet Archive (openly licensed)
+    enabled: true
+    kind: api_json
+    hosts:
+      - archive.org
+    host_patterns:
+      - '^ia\d{3,6}\.us\.archive\.org$'
+    robots: enforce
+    rate:
+      requests_per_second: 1.0
+      max_concurrent_downloads: 1
+      backoff_base_ms: 2000
+      backoff_max_ms: 120000
+    max_file_size_bytes: 2147483648
+    headers: {}
+    search:
+      url: 'https://archive.org/advancedsearch.php'
+      params:
+        q: '({query}) AND mediatype:software AND licenseurl:*creativecommons.org*'
+        'fl[]': [identifier, title, licenseurl, date, collection]
+        rows: '50'
+        page: '{page}'
+        output: json
+      results: '$.response.docs[*]'
+      fields:
+        id: identifier
+        title: title
+        license: licenseurl
+    item:
+      metadata_url: 'https://archive.org/metadata/{id}'
+      files: '$.files[?(@.source == "original")]'
+      download_url: 'https://archive.org/download/{id}/{file.name}'
+      checksums:
+        md5: md5
+        sha1: sha1
+    filters:
+      require_license_url_any:
+        - 'creativecommons.org/licenses/'
+        - 'creativecommons.org/publicdomain/zero/'
+        - 'creativecommons.org/publicdomain/mark/'
+      reject_if_metadata:
+        access-restricted-item: 'true'
+
+  - id: pdroms
+    name: PDRoms (homebrew)
+    enabled: true
+    kind: html_index
+    hosts:
+      - pdroms.de
+    robots: enforce
+    rate:
+      requests_per_second: 0.5
+      max_concurrent_downloads: 1
+      backoff_base_ms: 2000
+      backoff_max_ms: 120000
+    max_file_size_bytes: 536870912
+    index:
+      url: 'https://pdroms.de/files/{system_slug}/page/{page}'
+      item_link:
+        css: 'main article a[href^="https://pdroms.de/files/"]'
+        exclude_regex: '/page/\d+|/system/|show_restricted|^https://pdroms\.de/files/[^/]+/?$'
+      systems:
+        nintendo-game-boy-advance-gba: Game Boy Advance
+        nintendo-game-boy-gb-gbc: Game Boy (Color)
+        nintendo-ds: Nintendo DS
+        nintendo-entertainment-system-nes: NES
+        super-nintendo-entertainment-system-snes: SNES
+        sega-megadrive-genesis: Sega Genesis / Mega Drive
+        sega-dreamcast: Sega Dreamcast
+        sega-game-gear: Sega Game Gear
+        atari-2600: Atari 2600
+        commodore-64-c64: Commodore 64
+        sony-playstation-psx: PlayStation (PS1)
+        sony-playstation-portable-psp: PSP
+        miscellaneous: Miscellaneous
+    item:
+      title:
+        css: 'h1'
+      author:
+        css: 'h1 + p strong'
+      system:
+        css: 'a[href^="https://pdroms.de/files/"][href$="/"]'
+      size:
+        regex: 'Size\s*([\d.]+\s*[KMG]B)'
+      download_link:
+        css: 'a[href*="/?__df="]'
+    filters:
+      download_url_regex: '^https://pdroms\.de/\?__df=[0-9a-f]+$'
+      forbid_query_params:
+        - show_restricted
+
+  - id: itch_io
+    name: itch.io (free, creator-hosted)
+    enabled: true
+    kind: feed_discovery_only
+    hosts:
+      - itch.io
+    host_patterns:
+      - '^[a-z0-9][a-z0-9-]{0,62}\.itch\.io$'
+    robots: enforce
+    rate:
+      requests_per_second: 0.5
+      max_concurrent_downloads: 0
+    max_file_size_bytes: 0
+    feeds:
+      - 'https://itch.io/games/free/tag-homebrew.xml'
+      - 'https://itch.io/games/free/tag-retro.xml'
+    filters:
+      require_free: true
+      allow_automated_download: false

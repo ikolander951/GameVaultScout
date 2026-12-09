@@ -1,0 +1,20 @@
+{
+  "server": "ia801234.us.archive.org",
+  "dir": "/12/items/homebrew-restricted",
+  "metadata": {
+    "identifier": "homebrew-restricted",
+    "title": "Restricted CC Item",
+    "mediatype": "software",
+    "licenseurl": "https://creativecommons.org/licenses/by/4.0/",
+    "access-restricted-item": "true"
+  },
+  "files": [
+    {
+      "name": "restricted.zip",
+      "source": "original",
+      "size": "128",
+      "md5": "d41d8cd98f00b204e9800998ecf8427e",
+      "format": "ZIP"
+    }
+  ]
+}

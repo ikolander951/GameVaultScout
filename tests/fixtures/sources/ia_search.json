@@ -1,0 +1,53 @@
+{
+  "responseHeader": {
+    "status": 0,
+    "QTime": 12
+  },
+  "response": {
+    "numFound": 6,
+    "start": 0,
+    "docs": [
+      {
+        "identifier": "homebrew-cc-by-demo",
+        "title": "Starfield Homebrew (CC-BY)",
+        "licenseurl": "https://creativecommons.org/licenses/by/4.0/",
+        "date": "2024-05-01T00:00:00Z",
+        "collection": ["open_source_software"]
+      },
+      {
+        "identifier": "homebrew-cc0-demo",
+        "title": "Pixel Maze (CC0)",
+        "licenseurl": "http://creativecommons.org/publicdomain/zero/1.0/",
+        "date": "2023-10-12T00:00:00Z",
+        "collection": ["open_source_software"]
+      },
+      {
+        "identifier": "homebrew-pd-mark-demo",
+        "title": "Public Domain Breakout",
+        "licenseurl": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "date": "2022-01-15T00:00:00Z",
+        "collection": ["open_source_software"]
+      },
+      {
+        "identifier": "unlicensed-item",
+        "title": "Unlicensed Archive Item",
+        "date": "2020-01-01T00:00:00Z",
+        "collection": ["software"]
+      },
+      {
+        "identifier": "rightsstatements-item",
+        "title": "RightsStatements Restricted Item",
+        "licenseurl": "https://rightsstatements.org/vocab/InC/1.0/",
+        "date": "2021-06-01T00:00:00Z",
+        "collection": ["software"]
+      },
+      {
+        "identifier": "spoofed-license-item",
+        "title": "Spoofed License Domain Item",
+        "licenseurl": "https://creativecommons.org.evil.com/licenses/by/4.0/",
+        "date": "2024-02-02T00:00:00Z",
+        "collection": ["software"]
+      }
+    ]
+  }
+}

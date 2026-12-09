@@ -1,0 +1,2 @@
+# Keep bundled sources.yaml byte-identical across platforms so SHA-256 integrity digest matches.
+app/data/sources.yaml text eol=lf

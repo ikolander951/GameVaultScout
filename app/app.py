@@ -109,6 +109,26 @@ from site_profiles import (
     SiteProfileManager,
     normalize_host,
 )
+from sources import (
+    LEGAL_SOURCES_USER_AGENT,
+    STATE_DONE,
+    STATE_DOWNLOADING,
+    STATE_FAILED,
+    STATE_PAUSED,
+    STATE_QUEUED,
+    STATE_VERIFYING,
+    AllowlistGate,
+    ConfigurableSource,
+    DownloadableFile,
+    GatedSession,
+    QueueEntry,
+    SourceDownloadQueue,
+    SourceItem,
+    SourceRegistry,
+    SourceSpec,
+    import_downloaded_file,
+    try_load_registry,
+)
 from system_profiles import SYSTEM_PROFILES, detect_system_from_text
 from ui_icons import get_icon, get_pixmap
 from updater import (
@@ -236,6 +256,135 @@ class ScrapeWorker(QThread):
             )
             items = scraper.scrape_url(self.url, include_subpages=True)
             self.finished_items.emit(items)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class LegalSourceFetchWorker(QThread):
+    finished_items = Signal(list)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        source: ConfigurableSource,
+        *,
+        mode: str,
+        query: str = "",
+        system: str = "",
+        page: int = 1,
+    ) -> None:
+        super().__init__()
+        self.source = source
+        self.mode = mode
+        self.query = query
+        self.system = system
+        self.page = page
+
+    def run(self) -> None:
+        try:
+            if self.mode == "browse":
+                items = self.source.browse(system=self.system, page=self.page)
+            else:
+                items = self.source.search(query=self.query, page=self.page, system=self.system)
+            self.finished_items.emit(items)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class LegalSourceResolveWorker(QThread):
+    resolved_files = Signal(object, list)
+    failed = Signal(str)
+
+    def __init__(self, source: ConfigurableSource, item: SourceItem) -> None:
+        super().__init__()
+        self.source = source
+        self.item = item
+
+    def run(self) -> None:
+        try:
+            files = self.source.resolve(self.item)
+            self.resolved_files.emit(self.item, files)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class LegalQueueWorker(QThread):
+    entry_progress = Signal(str, int, int)
+    entry_status = Signal(str, str)
+    queue_changed = Signal()
+    audit_ready = Signal(str, object)
+    entry_failed = Signal(str, str)
+
+    def __init__(self, queue: SourceDownloadQueue) -> None:
+        super().__init__()
+        self.queue = queue
+        self._stop_requested = False
+
+    def request_stop(self) -> None:
+        self._stop_requested = True
+
+    def run(self) -> None:
+        while not self._stop_requested:
+            nxt = self.queue.next_queued_entry()
+            if nxt is None:
+                break
+            entry_id = nxt.entry_id
+            self.queue_changed.emit()
+            try:
+                _entry, report = self.queue.process_entry(
+                    entry_id,
+                    progress_cb=lambda eid, done, total: self.entry_progress.emit(eid, done, total),
+                    status_cb=lambda eid, msg: self.entry_status.emit(eid, msg),
+                )
+                self.queue_changed.emit()
+                if report is not None:
+                    self.audit_ready.emit(entry_id, report)
+            except Exception as exc:
+                self.queue_changed.emit()
+                self.entry_failed.emit(entry_id, str(exc))
+
+
+class LegalImportWorker(QThread):
+    status_changed = Signal(str)
+    import_ready = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        local_file: Path,
+        item: SourceItem,
+        quarantine_root: Path,
+        *,
+        gate: Optional[AllowlistGate],
+        system_id: str,
+        auto_extract: bool,
+        run_defender: bool,
+        vt_api_key: str,
+    ) -> None:
+        super().__init__()
+        self.local_file = local_file
+        self.item = item
+        self.quarantine_root = quarantine_root
+        self.gate = gate
+        self.system_id = system_id
+        self.auto_extract = auto_extract
+        self.run_defender = run_defender
+        self.vt_api_key = vt_api_key
+
+    def run(self) -> None:
+        try:
+            _stage_dir, _dest_file, _prov_path, report = import_downloaded_file(
+                self.local_file,
+                self.item,
+                self.quarantine_root,
+                gate=self.gate,
+                system_id=self.system_id,
+                auto_extract=self.auto_extract,
+                run_defender=self.run_defender,
+                vt_api_key=self.vt_api_key,
+                log_cb=lambda msg: self.status_changed.emit(msg),
+            )
+            self.import_ready.emit(report)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -843,6 +992,39 @@ class GameVaultScoutWindow(QMainWindow):
         self.site_profiles = SiteProfileManager.from_config_dict(self.config.get("site_profiles"))
         self.crawl_controller = AdaptiveHostController()
         self.robots_cache = RobotsPolicyCache()
+        self.legal_registry: Optional[SourceRegistry] = None
+        self.legal_registry_error: Optional[str] = None
+        self.legal_registry, self.legal_registry_error = try_load_registry()
+        self.legal_gate: Optional[AllowlistGate] = (
+            AllowlistGate(self.legal_registry) if self.legal_registry is not None else None
+        )
+        self.legal_session: Optional[GatedSession] = (
+            GatedSession(
+                self.legal_gate,
+                site_profiles=self.site_profiles,
+                controller=self.crawl_controller,
+            )
+            if self.legal_gate is not None
+            else None
+        )
+        self.legal_queue: Optional[SourceDownloadQueue] = (
+            SourceDownloadQueue(
+                self.legal_registry,
+                self.legal_session,
+                Path(self.config["quarantine_dir"]),
+                auto_extract=bool(self.config.get("auto_extract", True)),
+                run_defender=bool(self.config.get("run_defender", True)),
+                vt_api_key=str(self.config.get("vt_api_key", "")),
+            )
+            if self.legal_registry is not None and self.legal_session is not None
+            else None
+        )
+        self._legal_results: list[SourceItem] = []
+        self._legal_audit_reports: dict[str, AuditReport] = {}
+        self._legal_fetch_worker: Optional[LegalSourceFetchWorker] = None
+        self._legal_resolve_worker: Optional[LegalSourceResolveWorker] = None
+        self._legal_queue_worker: Optional[LegalQueueWorker] = None
+        self._legal_import_worker: Optional[LegalImportWorker] = None
         w = max(980, min(3840, int(self.config.get("window_width", 1240))))
         h = max(640, min(2160, int(self.config.get("window_height", 800))))
         self.resize(w, h)
@@ -890,6 +1072,7 @@ class GameVaultScoutWindow(QMainWindow):
         self._build_auditor_page()
         self._build_vault_page()
         self._build_bios_page()
+        self._build_legal_sources_page()
         self._build_settings_page()
         self._install_shortcuts()
         self._setup_tray_icon()
@@ -967,7 +1150,23 @@ class GameVaultScoutWindow(QMainWindow):
                 return
             self.dl_worker.cancel()
 
-        for worker in (self.dl_worker, self.scrape_worker, self.audit_worker, self.update_check_worker):
+        if self._legal_queue_worker and self._legal_queue_worker.isRunning():
+            self._legal_queue_worker.request_stop()
+            if self.legal_queue is not None:
+                for ent in self.legal_queue.list_entries():
+                    if ent.state == STATE_DOWNLOADING:
+                        self.legal_queue.pause(ent.entry_id)
+
+        for worker in (
+            self.dl_worker,
+            self.scrape_worker,
+            self.audit_worker,
+            self.update_check_worker,
+            self._legal_fetch_worker,
+            self._legal_resolve_worker,
+            self._legal_queue_worker,
+            self._legal_import_worker,
+        ):
             if worker and worker.isRunning():
                 worker.wait(3000)
 
@@ -1061,6 +1260,18 @@ class GameVaultScoutWindow(QMainWindow):
         self.bios_export_csv_btn.setIcon(get_icon("file_export", p.text_primary, 14))
         self.bios_open_dir_btn.setIcon(get_icon("folder", p.text_primary, 14))
 
+        # Legal Sources icons & delegates
+        if hasattr(self, "legal_results_badge_delegate"):
+            self.legal_results_badge_delegate.set_palette(p)
+        if hasattr(self, "legal_queue_badge_delegate"):
+            self.legal_queue_badge_delegate.set_palette(p)
+        if hasattr(self, "legal_search_btn"):
+            self.legal_search_btn.setIcon(get_icon("search", "#ffffff", 15))
+            self.legal_browse_btn.setIcon(get_icon("layers", p.text_primary, 15))
+            self.legal_queue_dl_btn.setIcon(get_icon("download", "#ffffff", 15))
+            self.legal_open_itch_btn.setIcon(get_icon("external_link", "#ffffff", 15))
+            self.legal_import_btn.setIcon(get_icon("file", p.text_primary, 15))
+
         # Settings icons & appearance segmented buttons
         self.lib_browse_btn.setIcon(get_icon("folder", p.text_primary, 14))
         self.lib_open_btn.setIcon(get_icon("external_link", p.text_primary, 14))
@@ -1089,6 +1300,10 @@ class GameVaultScoutWindow(QMainWindow):
             self.sites_table.viewport().update()
         if hasattr(self, "bios_table"):
             self.bios_table.viewport().update()
+        if hasattr(self, "legal_results_table"):
+            self.legal_results_table.viewport().update()
+        if hasattr(self, "legal_queue_table"):
+            self.legal_queue_table.viewport().update()
 
         if save and self._persist_state:
             self.config["theme_mode"] = norm
@@ -1155,7 +1370,8 @@ class GameVaultScoutWindow(QMainWindow):
             (1, "Security Auditor", "Ctrl+2"),
             (2, "Vault && Quarantine", "Ctrl+3"),
             (3, "BIOS Checker", "Ctrl+4"),
-            (4, "Settings", "Ctrl+5"),
+            (4, "Legal Sources", "Ctrl+5"),
+            (5, "Settings", "Ctrl+6"),
         ):
             act = QAction(label, self)
             act.setShortcut(QKeySequence(shortcut))
@@ -1193,7 +1409,7 @@ class GameVaultScoutWindow(QMainWindow):
         tools_menu.addSeparator()
         act_settings = QAction("&Settings", self)
         act_settings.setShortcut(QKeySequence("Ctrl+,"))
-        act_settings.triggered.connect(lambda: self._switch_page(4))
+        act_settings.triggered.connect(lambda: self._switch_page(5))
         tools_menu.addAction(act_settings)
 
         # Help
@@ -1241,6 +1457,9 @@ class GameVaultScoutWindow(QMainWindow):
         elif cur == 3:
             self.bios_filter_input.setFocus()
             self.bios_filter_input.selectAll()
+        elif cur == 4:
+            self.legal_query_input.setFocus()
+            self.legal_query_input.selectAll()
 
     def _setup_tray_icon(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable() or self._app_icon.isNull():
@@ -1336,6 +1555,11 @@ class GameVaultScoutWindow(QMainWindow):
         self.config["window_width"] = self.width()
         self.config["window_height"] = self.height()
         self.config["theme_mode"] = self._theme_mode
+        if self.legal_queue is not None:
+            self.legal_queue.quarantine_root = Path(self.config["quarantine_dir"])
+            self.legal_queue.auto_extract = bool(self.config["auto_extract"])
+            self.legal_queue.run_defender = bool(self.config["run_defender"])
+            self.legal_queue.vt_api_key = str(self.config["vt_api_key"])
         self._write_config_file()
 
     def _save_config(self) -> None:
@@ -1354,6 +1578,11 @@ class GameVaultScoutWindow(QMainWindow):
             ln.strip() for ln in self.better_on_pc_edit.toPlainText().splitlines() if ln.strip()
         ]
         self.config["theme_mode"] = self._theme_mode
+        if self.legal_queue is not None:
+            self.legal_queue.quarantine_root = Path(self.config["quarantine_dir"])
+            self.legal_queue.auto_extract = bool(self.config["auto_extract"])
+            self.legal_queue.run_defender = bool(self.config["run_defender"])
+            self.legal_queue.vt_api_key = str(self.config["vt_api_key"])
         self._write_config_file()
         self._refresh_vault_view(silent=True)
         self.toast.show_toast("Settings saved successfully", tone="success")
@@ -2029,7 +2258,571 @@ class GameVaultScoutWindow(QMainWindow):
         self.pages.addWidget(page)
 
     # ------------------------------------------------------------------
-    # Page 4: Settings
+    # Page 4: Legal Sources (Bundled Read-Only Allowlist)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _describe_source_policy(spec: SourceSpec) -> str:
+        hosts_txt = ", ".join(spec.hosts)
+        if spec.host_patterns:
+            hosts_txt += f" (+ {len(spec.host_patterns)} anchored pattern)"
+        if spec.kind == "api_json":
+            policy = "Openly licensed only (CC / CC0 / PD Mark); re-verified at download time"
+        elif spec.kind == "html_index":
+            policy = "Homebrew only via pdroms.de /?__df= links; local filtering (no site search)"
+        else:
+            policy = "Discovery & browser import only — free creator-hosted projects; no automated download"
+        return (
+            f"Hosts: {hosts_txt}  ·  Policy: {policy}  ·  "
+            f"robots.txt: enforced  ·  Rate: {spec.rate.requests_per_second:g} req/s"
+        )
+
+    def _build_legal_sources_page(self) -> None:
+        page = QWidget()
+        page.setObjectName("pageContainer")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(12)
+
+        header_row, _ = self._make_page_header(
+            "Legal Sources",
+            "Bundled, read-only allowlisted sources with enforced robots.txt, rate limits, checksums, and Quarantine audit.",
+        )
+        layout.addLayout(header_row)
+
+        # Disabled / integrity error banner if bundled sources.yaml failed verification
+        self.legal_error_banner = QLabel("")
+        self.legal_error_banner.setWordWrap(True)
+        self.legal_error_banner.setObjectName("mutedLabel")
+        self.legal_error_banner.setVisible(False)
+        layout.addWidget(self.legal_error_banner)
+
+        # Source Picker & Read-Only Policy Card (NO add / edit / import source controls)
+        picker_card = QFrame()
+        picker_card.setObjectName("settingSection")
+        pc_layout = QVBoxLayout(picker_card)
+        pc_layout.setContentsMargins(14, 10, 14, 10)
+        pc_layout.setSpacing(8)
+
+        src_row = QHBoxLayout()
+        src_row.setSpacing(10)
+        src_lbl = QLabel("Source (Bundled, Read-Only):")
+        self.legal_source_combo = QComboBox()
+        self.legal_source_combo.setMinimumWidth(280)
+        if self.legal_registry is not None:
+            for spec in self.legal_registry.enabled_sources():
+                self.legal_source_combo.addItem(spec.name, spec.id)
+        self.legal_source_combo.currentIndexChanged.connect(self._on_legal_source_changed)
+
+        self.legal_ua_lbl = QLabel(f"UA: {LEGAL_SOURCES_USER_AGENT}")
+        self.legal_ua_lbl.setObjectName("mutedLabel")
+
+        src_row.addWidget(src_lbl)
+        src_row.addWidget(self.legal_source_combo)
+        src_row.addStretch(1)
+        src_row.addWidget(self.legal_ua_lbl)
+        pc_layout.addLayout(src_row)
+
+        self.legal_policy_lbl = QLabel("")
+        self.legal_policy_lbl.setObjectName("mutedLabel")
+        self.legal_policy_lbl.setWordWrap(True)
+        pc_layout.addWidget(self.legal_policy_lbl)
+
+        # Search / Browse controls row
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(8)
+        self.legal_query_input = QLineEdit()
+        self.legal_query_input.setPlaceholderText("Search query or local filter...")
+        self.legal_query_input.setClearButtonEnabled(True)
+        self.legal_query_input.returnPressed.connect(lambda: self._start_legal_fetch(mode="search"))
+
+        self.legal_system_combo = QComboBox()
+        self.legal_system_combo.setMinimumWidth(190)
+
+        self.legal_page_spin = QSpinBox()
+        self.legal_page_spin.setRange(1, 99)
+        self.legal_page_spin.setPrefix("Page ")
+        self.legal_page_spin.setValue(1)
+
+        self.legal_search_btn = QPushButton("Search")
+        self.legal_search_btn.setObjectName("primaryBtn")
+        self.legal_search_btn.setCursor(Qt.PointingHandCursor)
+        self.legal_search_btn.clicked.connect(lambda: self._start_legal_fetch(mode="search"))
+
+        self.legal_browse_btn = QPushButton("Browse")
+        self.legal_browse_btn.setCursor(Qt.PointingHandCursor)
+        self.legal_browse_btn.clicked.connect(lambda: self._start_legal_fetch(mode="browse"))
+
+        ctrl_row.addWidget(self.legal_query_input, 1)
+        ctrl_row.addWidget(self.legal_system_combo)
+        ctrl_row.addWidget(self.legal_page_spin)
+        ctrl_row.addWidget(self.legal_search_btn)
+        ctrl_row.addWidget(self.legal_browse_btn)
+        pc_layout.addLayout(ctrl_row)
+
+        self.legal_status_lbl = QLabel("Select a bundled legal source and click Search or Browse.")
+        self.legal_status_lbl.setObjectName("mutedLabel")
+        pc_layout.addWidget(self.legal_status_lbl)
+        layout.addWidget(picker_card)
+
+        # Results Table
+        self.legal_results_table = QTableWidget(0, 5)
+        self.legal_results_table.setHorizontalHeaderLabels(
+            ["Title", "Source / Author", "System / Platforms", "License / Policy", "Mode"]
+        )
+        self.legal_results_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.legal_results_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.legal_results_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.legal_results_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Interactive)
+        self.legal_results_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.legal_results_table.setColumnWidth(3, 220)
+        self.legal_results_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.legal_results_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.legal_results_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.legal_results_table.setAlternatingRowColors(True)
+        self.legal_results_table.setShowGrid(False)
+        self.legal_results_table.verticalHeader().setVisible(False)
+        self.legal_results_table.verticalHeader().setDefaultSectionSize(34)
+        self.legal_results_badge_delegate = StatusBadgeDelegate(self.legal_results_table)
+        self.legal_results_table.setItemDelegateForColumn(4, self.legal_results_badge_delegate)
+        self.legal_results_table.itemSelectionChanged.connect(self._update_legal_action_states)
+        layout.addWidget(self.legal_results_table, 2)
+
+        # Results Action Row
+        res_actions = QHBoxLayout()
+        res_actions.setSpacing(8)
+        self.legal_queue_dl_btn = QPushButton("Queue Download")
+        self.legal_queue_dl_btn.setObjectName("primaryBtn")
+        self.legal_queue_dl_btn.setCursor(Qt.PointingHandCursor)
+        self.legal_queue_dl_btn.clicked.connect(self._queue_selected_legal_item)
+
+        self.legal_open_itch_btn = QPushButton("Open on itch.io")
+        self.legal_open_itch_btn.setObjectName("primaryBtn")
+        self.legal_open_itch_btn.setCursor(Qt.PointingHandCursor)
+        self.legal_open_itch_btn.clicked.connect(self._open_selected_legal_item_in_browser)
+
+        self.legal_import_btn = QPushButton("Import Downloaded File...")
+        self.legal_import_btn.setCursor(Qt.PointingHandCursor)
+        self.legal_import_btn.clicked.connect(self._import_downloaded_legal_file)
+
+        res_actions.addWidget(self.legal_queue_dl_btn)
+        res_actions.addWidget(self.legal_open_itch_btn)
+        res_actions.addWidget(self.legal_import_btn)
+        res_actions.addStretch(1)
+        layout.addLayout(res_actions)
+
+        # Persistent Download Queue Panel
+        q_header = QLabel("Download Queue (Persisted · HTTP Range Resume · Quarantine + Audit)")
+        q_header.setObjectName("sectionTitle")
+        layout.addWidget(q_header)
+
+        self.legal_queue_table = QTableWidget(0, 5)
+        self.legal_queue_table.setHorizontalHeaderLabels(
+            ["Title / File", "Source", "State", "Progress", "Audit / Details"]
+        )
+        self.legal_queue_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.legal_queue_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.legal_queue_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.legal_queue_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.legal_queue_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        self.legal_queue_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.legal_queue_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.legal_queue_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.legal_queue_table.setAlternatingRowColors(True)
+        self.legal_queue_table.setShowGrid(False)
+        self.legal_queue_table.verticalHeader().setVisible(False)
+        self.legal_queue_table.verticalHeader().setDefaultSectionSize(32)
+        self.legal_queue_table.setMinimumHeight(140)
+        self.legal_queue_badge_delegate = StatusBadgeDelegate(self.legal_queue_table)
+        self.legal_queue_table.setItemDelegateForColumn(2, self.legal_queue_badge_delegate)
+        self.legal_queue_table.itemSelectionChanged.connect(self._update_legal_queue_buttons)
+        layout.addWidget(self.legal_queue_table, 1)
+
+        q_actions = QHBoxLayout()
+        q_actions.setSpacing(8)
+        self.legal_q_resume_btn = QPushButton("Start / Resume")
+        self.legal_q_resume_btn.setObjectName("primaryBtn")
+        self.legal_q_resume_btn.setCursor(Qt.PointingHandCursor)
+        self.legal_q_resume_btn.clicked.connect(self._resume_selected_queue_entry)
+
+        self.legal_q_pause_btn = QPushButton("Pause")
+        self.legal_q_pause_btn.setCursor(Qt.PointingHandCursor)
+        self.legal_q_pause_btn.clicked.connect(self._pause_selected_queue_entry)
+
+        self.legal_q_cancel_btn = QPushButton("Cancel")
+        self.legal_q_cancel_btn.setCursor(Qt.PointingHandCursor)
+        self.legal_q_cancel_btn.clicked.connect(self._cancel_selected_queue_entry)
+
+        self.legal_q_open_audit_btn = QPushButton("Open Audit Report")
+        self.legal_q_open_audit_btn.setCursor(Qt.PointingHandCursor)
+        self.legal_q_open_audit_btn.clicked.connect(self._open_selected_queue_audit)
+
+        q_actions.addWidget(self.legal_q_resume_btn)
+        q_actions.addWidget(self.legal_q_pause_btn)
+        q_actions.addWidget(self.legal_q_cancel_btn)
+        q_actions.addStretch(1)
+        q_actions.addWidget(self.legal_q_open_audit_btn)
+        layout.addLayout(q_actions)
+
+        if self.legal_registry is None:
+            err_msg = self.legal_registry_error or "Bundled sources.yaml failed verification."
+            self.legal_error_banner.setText(f"Legal Sources Engine Disabled: {err_msg}")
+            self.legal_error_banner.setVisible(True)
+            for w in (
+                self.legal_source_combo,
+                self.legal_query_input,
+                self.legal_system_combo,
+                self.legal_page_spin,
+                self.legal_search_btn,
+                self.legal_browse_btn,
+                self.legal_queue_dl_btn,
+                self.legal_open_itch_btn,
+                self.legal_import_btn,
+                self.legal_q_resume_btn,
+                self.legal_q_pause_btn,
+                self.legal_q_cancel_btn,
+                self.legal_q_open_audit_btn,
+            ):
+                w.setEnabled(False)
+        else:
+            self._on_legal_source_changed()
+            self._render_legal_queue_table()
+
+        self.pages.addWidget(page)
+
+    def _current_legal_spec(self) -> Optional[SourceSpec]:
+        if self.legal_registry is None:
+            return None
+        sid = str(self.legal_source_combo.currentData() or "")
+        return self.legal_registry.get(sid)
+
+    def _on_legal_source_changed(self) -> None:
+        spec = self._current_legal_spec()
+        if spec is None:
+            return
+        self.legal_policy_lbl.setText(self._describe_source_policy(spec))
+        self.legal_system_combo.clear()
+        if spec.kind == "html_index" and spec.index:
+            systems = spec.index.get("systems") or {}
+            for slug, label in systems.items():
+                self.legal_system_combo.addItem(str(label), str(slug))
+            self.legal_system_combo.setVisible(True)
+            self.legal_page_spin.setVisible(True)
+            self.legal_query_input.setPlaceholderText("Local filter over fetched PDRoms page (no site search)...")
+        elif spec.kind == "feed_discovery_only":
+            self.legal_system_combo.addItem("All Free Feeds", "")
+            for feed_url in spec.feeds:
+                tag = Path(feed_url).stem
+                self.legal_system_combo.addItem(tag, tag)
+            self.legal_system_combo.setVisible(True)
+            self.legal_page_spin.setVisible(False)
+            self.legal_query_input.setPlaceholderText("Filter free itch.io feed items locally...")
+        else:
+            self.legal_system_combo.setVisible(False)
+            self.legal_page_spin.setVisible(True)
+            self.legal_query_input.setPlaceholderText("Search openly licensed Internet Archive software...")
+        self._update_legal_action_states()
+
+    def _start_legal_fetch(self, *, mode: str) -> None:
+        spec = self._current_legal_spec()
+        if spec is None or self.legal_session is None:
+            return
+        if self._legal_fetch_worker and self._legal_fetch_worker.isRunning():
+            return
+        src = ConfigurableSource(spec, self.legal_session)
+        query = self.legal_query_input.text().strip()
+        system = str(self.legal_system_combo.currentData() or "")
+        page = self.legal_page_spin.value()
+
+        self.legal_search_btn.setEnabled(False)
+        self.legal_browse_btn.setEnabled(False)
+        self.legal_status_lbl.setText(f"Fetching {spec.name}...")
+
+        self._legal_fetch_worker = LegalSourceFetchWorker(
+            src,
+            mode=mode,
+            query=query,
+            system=system,
+            page=page,
+        )
+        self._legal_fetch_worker.finished_items.connect(self._on_legal_fetch_done)
+        self._legal_fetch_worker.failed.connect(self._on_legal_fetch_failed)
+        self._legal_fetch_worker.start()
+
+    def _on_legal_fetch_done(self, items: list) -> None:
+        self.legal_search_btn.setEnabled(True)
+        self.legal_browse_btn.setEnabled(True)
+        self._legal_results = list(items)
+        self._render_legal_results_table()
+        self.legal_status_lbl.setText(f"Loaded {len(self._legal_results)} allowed item(s).")
+
+    def _on_legal_fetch_failed(self, err: str) -> None:
+        self.legal_search_btn.setEnabled(True)
+        self.legal_browse_btn.setEnabled(True)
+        self.legal_status_lbl.setText(f"Fetch failed: {err}")
+        QMessageBox.warning(self, "Legal Source Fetch Error", err)
+
+    def _render_legal_results_table(self) -> None:
+        self.legal_results_table.setRowCount(len(self._legal_results))
+        for r, item in enumerate(self._legal_results):
+            t_cell = QTableWidgetItem(item.title)
+            t_cell.setToolTip(item.item_url)
+            self.legal_results_table.setItem(r, 0, t_cell)
+            self.legal_results_table.setItem(r, 1, QTableWidgetItem(item.author or item.source_id))
+            self.legal_results_table.setItem(r, 2, QTableWidgetItem(item.system or "—"))
+            lic_text = item.license_url or (item.price if item.source_id == "itch_io" else "Bundled Homebrew")
+            self.legal_results_table.setItem(r, 3, QTableWidgetItem(lic_text))
+            mode_lbl = "Direct Queue" if item.downloadable else "Browser + Import"
+            m_cell = QTableWidgetItem(mode_lbl)
+            m_cell.setData(Qt.UserRole + 1, "success" if item.downloadable else "warning")
+            self.legal_results_table.setItem(r, 4, m_cell)
+        self._update_legal_action_states()
+
+    def _selected_legal_item(self) -> Optional[SourceItem]:
+        row = self.legal_results_table.currentRow()
+        if 0 <= row < len(self._legal_results):
+            return self._legal_results[row]
+        return None
+
+    def _update_legal_action_states(self) -> None:
+        spec = self._current_legal_spec()
+        item = self._selected_legal_item()
+        is_discovery_only = bool(spec and (spec.kind == "feed_discovery_only" or not spec.allow_automated_download))
+        self.legal_queue_dl_btn.setVisible(not is_discovery_only)
+        self.legal_open_itch_btn.setVisible(is_discovery_only)
+        self.legal_import_btn.setVisible(is_discovery_only)
+
+        self.legal_queue_dl_btn.setEnabled(bool(item and item.downloadable and not is_discovery_only))
+        self.legal_open_itch_btn.setEnabled(bool(item and is_discovery_only))
+        self.legal_import_btn.setEnabled(bool(item and is_discovery_only))
+
+    def _queue_selected_legal_item(self) -> None:
+        item = self._selected_legal_item()
+        spec = self._current_legal_spec()
+        if item is None or spec is None or self.legal_session is None or self.legal_queue is None:
+            return
+        if self._legal_resolve_worker and self._legal_resolve_worker.isRunning():
+            return
+        self.legal_status_lbl.setText(f"Resolving files for '{item.title}'...")
+        self.legal_queue_dl_btn.setEnabled(False)
+        src = ConfigurableSource(spec, self.legal_session)
+        self._legal_resolve_worker = LegalSourceResolveWorker(src, item)
+        self._legal_resolve_worker.resolved_files.connect(self._on_legal_resolved)
+        self._legal_resolve_worker.failed.connect(self._on_legal_resolve_failed)
+        self._legal_resolve_worker.start()
+
+    def _on_legal_resolved(self, item: SourceItem, files: list) -> None:
+        self._update_legal_action_states()
+        if not files or self.legal_queue is None:
+            self.legal_status_lbl.setText(f"No downloadable files passed filters for '{item.title}'.")
+            QMessageBox.information(
+                self,
+                "No Downloadable Files",
+                f"'{item.title}' did not produce any downloadable files that pass the source license/legality filters.",
+            )
+            return
+        # Queue the primary resolved file (or first archive/game file)
+        chosen: DownloadableFile = files[0]
+        for cand in files:
+            if Path(cand.filename).suffix.lower() in {".zip", ".7z", ".rar", ".rom", ".gba", ".gb", ".gbc", ".nes", ".sfc", ".nds", ".iso", ".chd"}:
+                chosen = cand
+                break
+        sys_guess = detect_system_from_text(f"{chosen.title} {chosen.filename} {chosen.system}") or "generic"
+        try:
+            self.legal_queue.enqueue(chosen, system_id=sys_guess)
+        except Exception as exc:
+            QMessageBox.warning(self, "Could Not Queue Download", str(exc))
+            return
+        self._render_legal_queue_table()
+        self.legal_status_lbl.setText(f"Queued '{chosen.filename}' for download & audit.")
+        self.toast.show_toast(f"Queued: {chosen.filename}", tone="info")
+        self._ensure_legal_queue_running()
+
+    def _on_legal_resolve_failed(self, err: str) -> None:
+        self._update_legal_action_states()
+        self.legal_status_lbl.setText(f"Resolve failed: {err}")
+        QMessageBox.warning(self, "Resolve Error", err)
+
+    def _open_selected_legal_item_in_browser(self) -> None:
+        item = self._selected_legal_item()
+        if item is None or self.legal_gate is None:
+            return
+        try:
+            self.legal_gate.check(item.item_url, item.source_id)
+        except Exception as exc:
+            QMessageBox.warning(self, "Blocked URL", str(exc))
+            return
+        QDesktopServices.openUrl(QUrl(item.item_url))
+        self.legal_status_lbl.setText(
+            f"Opened '{item.title}' in browser. After downloading, click 'Import Downloaded File...' to quarantine & audit it."
+        )
+
+    def _import_downloaded_legal_file(self) -> None:
+        item = self._selected_legal_item()
+        if item is None:
+            return
+        if self._legal_import_worker and self._legal_import_worker.isRunning():
+            return
+        chosen_path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Select Downloaded File for '{item.title}'",
+            str(Path.home() / "Downloads"),
+        )
+        if not chosen_path:
+            return
+        sys_guess = detect_system_from_text(f"{item.title} {chosen_path} {item.system}") or "generic"
+        self.legal_status_lbl.setText(f"Importing '{Path(chosen_path).name}' into quarantine & auditing...")
+        self.legal_import_btn.setEnabled(False)
+        self._legal_import_worker = LegalImportWorker(
+            Path(chosen_path),
+            item,
+            Path(self.config["quarantine_dir"]),
+            gate=self.legal_gate,
+            system_id=sys_guess,
+            auto_extract=bool(self.config.get("auto_extract", True)),
+            run_defender=bool(self.config.get("run_defender", True)),
+            vt_api_key=str(self.config.get("vt_api_key", "")),
+        )
+        self._legal_import_worker.status_changed.connect(self.legal_status_lbl.setText)
+        self._legal_import_worker.import_ready.connect(self._on_legal_import_done)
+        self._legal_import_worker.failed.connect(self._on_legal_import_failed)
+        self._legal_import_worker.start()
+
+    def _on_legal_import_done(self, report: AuditReport) -> None:
+        self._update_legal_action_states()
+        self.legal_status_lbl.setText(f"Imported & audited: {report.verdict}")
+        self._display_audit_report(report)
+        self._refresh_vault_view(silent=True)
+        self._switch_page(1)
+        tone = "success" if report.verdict == "PASS" else ("warning" if report.verdict == "WARN" else "danger")
+        self.toast.show_toast(f"Imported & audited: {report.verdict}", tone=tone)
+
+    def _on_legal_import_failed(self, err: str) -> None:
+        self._update_legal_action_states()
+        self.legal_status_lbl.setText(f"Import failed: {err}")
+        QMessageBox.warning(self, "Import Error", err)
+
+    def _ensure_legal_queue_running(self) -> None:
+        if self.legal_queue is None:
+            return
+        if self._legal_queue_worker and self._legal_queue_worker.isRunning():
+            return
+        if self.legal_queue.next_queued_entry() is None:
+            return
+        self._legal_queue_worker = LegalQueueWorker(self.legal_queue)
+        self._legal_queue_worker.entry_progress.connect(self._on_legal_queue_progress)
+        self._legal_queue_worker.entry_status.connect(self._on_legal_queue_status)
+        self._legal_queue_worker.queue_changed.connect(self._render_legal_queue_table)
+        self._legal_queue_worker.audit_ready.connect(self._on_legal_queue_audit_ready)
+        self._legal_queue_worker.entry_failed.connect(self._on_legal_queue_entry_failed)
+        self._legal_queue_worker.start()
+
+    def _on_legal_queue_progress(self, _entry_id: str, _done: int, _total: int) -> None:
+        self._render_legal_queue_table()
+
+    def _on_legal_queue_status(self, _entry_id: str, msg: str) -> None:
+        self.legal_status_lbl.setText(msg)
+
+    def _on_legal_queue_audit_ready(self, entry_id: str, report: AuditReport) -> None:
+        self._legal_audit_reports[entry_id] = report
+        self._refresh_vault_view(silent=True)
+        self._render_legal_queue_table()
+        tone = "success" if report.verdict == "PASS" else ("warning" if report.verdict == "WARN" else "danger")
+        self.toast.show_toast(f"Legal download audited: {report.verdict}", tone=tone)
+
+    def _on_legal_queue_entry_failed(self, _entry_id: str, err: str) -> None:
+        self.legal_status_lbl.setText(f"Queue item failed: {err}")
+        self._render_legal_queue_table()
+
+    def _render_legal_queue_table(self) -> None:
+        if self.legal_queue is None:
+            return
+        entries = self.legal_queue.list_entries()
+        sel_id = self._selected_queue_entry_id()
+        self.legal_queue_table.setRowCount(len(entries))
+        tone_map = {
+            STATE_DONE: "success",
+            STATE_FAILED: "danger",
+            STATE_PAUSED: "warning",
+            STATE_DOWNLOADING: "accent",
+            STATE_VERIFYING: "accent",
+            STATE_QUEUED: "muted",
+        }
+        restore_row = -1
+        for r, ent in enumerate(entries):
+            if ent.entry_id == sel_id:
+                restore_row = r
+            name_cell = QTableWidgetItem(f"{ent.title} ({ent.filename})")
+            name_cell.setData(Qt.UserRole, ent.entry_id)
+            self.legal_queue_table.setItem(r, 0, name_cell)
+            self.legal_queue_table.setItem(r, 1, QTableWidgetItem(ent.source_id))
+            st_cell = QTableWidgetItem(ent.state.upper())
+            st_cell.setData(Qt.UserRole + 1, tone_map.get(ent.state, "muted"))
+            self.legal_queue_table.setItem(r, 2, st_cell)
+            if ent.total_bytes > 0:
+                pct = min(100, int(ent.bytes_downloaded * 100 / ent.total_bytes))
+                prog_txt = f"{pct}% ({_format_bytes(ent.bytes_downloaded)} / {_format_bytes(ent.total_bytes)})"
+            elif ent.bytes_downloaded > 0:
+                prog_txt = _format_bytes(ent.bytes_downloaded)
+            else:
+                prog_txt = "—"
+            self.legal_queue_table.setItem(r, 3, QTableWidgetItem(prog_txt))
+            info_txt = ent.error if ent.error else (f"Audit: {ent.audit_verdict}" if ent.audit_verdict else ent.license_url)
+            self.legal_queue_table.setItem(r, 4, QTableWidgetItem(info_txt))
+        if restore_row >= 0:
+            self.legal_queue_table.selectRow(restore_row)
+        self._update_legal_queue_buttons()
+
+    def _selected_queue_entry_id(self) -> Optional[str]:
+        row = self.legal_queue_table.currentRow()
+        if row < 0:
+            return None
+        cell = self.legal_queue_table.item(row, 0)
+        return str(cell.data(Qt.UserRole)) if cell else None
+
+    def _update_legal_queue_buttons(self) -> None:
+        eid = self._selected_queue_entry_id()
+        ent = self.legal_queue.get_entry(eid) if (eid and self.legal_queue) else None
+        has_sel = ent is not None
+        self.legal_q_pause_btn.setEnabled(bool(ent and ent.state in (STATE_QUEUED, STATE_DOWNLOADING)))
+        self.legal_q_resume_btn.setEnabled(
+            bool(
+                (ent and ent.state in (STATE_PAUSED, STATE_FAILED, STATE_QUEUED))
+                or (self.legal_queue and self.legal_queue.next_queued_entry() is not None)
+            )
+        )
+        self.legal_q_cancel_btn.setEnabled(has_sel)
+        self.legal_q_open_audit_btn.setEnabled(bool(eid and eid in self._legal_audit_reports))
+
+    def _pause_selected_queue_entry(self) -> None:
+        eid = self._selected_queue_entry_id()
+        if eid and self.legal_queue:
+            self.legal_queue.pause(eid)
+            self._render_legal_queue_table()
+
+    def _resume_selected_queue_entry(self) -> None:
+        if not self.legal_queue:
+            return
+        eid = self._selected_queue_entry_id()
+        if eid:
+            self.legal_queue.resume(eid)
+        self._render_legal_queue_table()
+        self._ensure_legal_queue_running()
+
+    def _cancel_selected_queue_entry(self) -> None:
+        eid = self._selected_queue_entry_id()
+        if eid and self.legal_queue:
+            self.legal_queue.cancel(eid)
+            self._legal_audit_reports.pop(eid, None)
+            self._render_legal_queue_table()
+
+    def _open_selected_queue_audit(self) -> None:
+        eid = self._selected_queue_entry_id()
+        if eid and eid in self._legal_audit_reports:
+            self._display_audit_report(self._legal_audit_reports[eid])
+            self._switch_page(1)
+
+    # ------------------------------------------------------------------
+    # Page 5: Settings
     # ------------------------------------------------------------------
     def _build_settings_page(self) -> None:
         page = QWidget()
@@ -2434,6 +3227,15 @@ class GameVaultScoutWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Settings -> Sites Table Handlers
     # ------------------------------------------------------------------
+    def _is_managed_legal_host(self, host_or_url: str) -> bool:
+        if self.legal_registry is not None and self.legal_registry.matches_any_managed_host(host_or_url):
+            return True
+        norm = normalize_host(host_or_url)
+        for protected in ("archive.org", "pdroms.de", "itch.io"):
+            if norm == protected or norm.endswith("." + protected):
+                return True
+        return False
+
     def _persist_site_profiles(self) -> None:
         try:
             self.config["site_profiles"] = self.site_profiles.to_config_dict()
@@ -2444,7 +3246,8 @@ class GameVaultScoutWindow(QMainWindow):
         self._render_sites_table()
 
     def _render_sites_table(self) -> None:
-        profiles = self.site_profiles.list_profiles()
+        # Settings -> Sites must never display or edit bundled Legal Sources hosts
+        profiles = [p for p in self.site_profiles.list_profiles() if not self._is_managed_legal_host(p.host)]
         self.sites_table.setRowCount(len(profiles))
         for r, prof in enumerate(profiles):
             host_label = f"{prof.host} (built-in)" if prof.builtin else prof.host
@@ -2486,19 +3289,34 @@ class GameVaultScoutWindow(QMainWindow):
     def _add_site_profile(self) -> None:
         dlg = SiteProfileDialog(self, profile=None, app_icon=self._app_icon)
         if dlg.exec() == QDialog.Accepted and dlg.result_profile is not None:
+            if self._is_managed_legal_host(dlg.result_profile.host):
+                QMessageBox.warning(
+                    self,
+                    "Managed Legal Source",
+                    f"'{dlg.result_profile.host}' is managed by the bundled read-only Legal Sources allowlist. "
+                    "Its robots.txt, cookies, and headers cannot be configured here.",
+                )
+                return
             self.site_profiles.set_profile(dlg.result_profile)
             self._persist_site_profiles()
             self.toast.show_toast(f"Saved crawl profile for {dlg.result_profile.host}", tone="success")
 
     def _edit_selected_site_profile(self) -> None:
         host = self._selected_site_host()
-        if not host:
+        if not host or self._is_managed_legal_host(host):
             return
         prof = self.site_profiles.get_exact(host)
         if prof is None:
             return
         dlg = SiteProfileDialog(self, profile=prof, app_icon=self._app_icon)
         if dlg.exec() == QDialog.Accepted and dlg.result_profile is not None:
+            if self._is_managed_legal_host(dlg.result_profile.host):
+                QMessageBox.warning(
+                    self,
+                    "Managed Legal Source",
+                    f"'{dlg.result_profile.host}' is managed by the bundled read-only Legal Sources allowlist.",
+                )
+                return
             self.site_profiles.set_profile(dlg.result_profile)
             self._persist_site_profiles()
             self.toast.show_toast(f"Updated crawl profile for {dlg.result_profile.host}", tone="success")

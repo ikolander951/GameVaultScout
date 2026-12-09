@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<rss version="2.0">
+  <channel>
+    <title>Top free games tagged Homebrew - itch.io</title>
+    <link>https://itch.io/games/free/tag-homebrew</link>
+    <item>
+      <guid>https://benjelter.itch.io/opossum-country</guid>
+      <title>Opossum Country [Free] [Adventure]</title>
+      <plainTitle>Opossum Country</plainTitle>
+      <price>$0.00</price>
+      <currency>USD</currency>
+      <link>https://benjelter.itch.io/opossum-country</link>
+      <description><![CDATA[A horror story for Game Boy]]></description>
+      <pubDate>Fri, 11 Dec 2020 02:30:01 GMT</pubDate>
+      <platforms><html>yes</html><windows>yes</windows></platforms>
+    </item>
+    <item>
+      <guid>https://freinicke.itch.io/swordbird</guid>
+      <title>Swordbird Song: The Iron Owl Tower [Free] [Adventure]</title>
+      <plainTitle>Swordbird Song: The Iron Owl Tower</plainTitle>
+      <price>$0.00</price>
+      <currency>USD</currency>
+      <link>https://freinicke.itch.io/swordbird</link>
+      <description><![CDATA[Follow the Bird Hero in a short Action RPG game for Gameboy.]]></description>
+      <pubDate>Tue, 14 May 2024 12:00:00 GMT</pubDate>
+      <platforms><linux>yes</linux><osx>yes</osx></platforms>
+    </item>
+    <item>
+      <guid>https://paidcreator.itch.io/commercial-game</guid>
+      <title>Commercial Game [$4.99] [Action]</title>
+      <plainTitle>Commercial Game</plainTitle>
+      <price>$4.99</price>
+      <currency>USD</currency>
+      <link>https://paidcreator.itch.io/commercial-game</link>
+      <description><![CDATA[Not free]]></description>
+      <pubDate>Wed, 15 May 2024 12:00:00 GMT</pubDate>
+      <platforms><windows>yes</windows></platforms>
+    </item>
+    <item>
+      <guid>https://evil.example.com/offsite-game</guid>
+      <title>Offsite Spoof [Free]</title>
+      <plainTitle>Offsite Spoof</plainTitle>
+      <price>$0.00</price>
+      <currency>USD</currency>
+      <link>https://evil.example.com/offsite-game</link>
+      <description><![CDATA[Off-allowlist host]]></description>
+      <pubDate>Thu, 16 May 2024 12:00:00 GMT</pubDate>
+      <platforms><windows>yes</windows></platforms>
+    </item>
+  </channel>
+</rss>
