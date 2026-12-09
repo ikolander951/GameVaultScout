@@ -238,6 +238,11 @@ def download_release_asset(
     """Download a GitHub release asset safely and verify its SHA-256 checksum if known."""
     if not is_trusted_download_url(asset.download_url):
         raise RuntimeError(f"Blocked untrusted update download URL: {asset.download_url}")
+    if not asset.sha256:
+        raise RuntimeError(
+            "Update has no published SHA-256 checksum, so it cannot be verified. "
+            "Download it manually from GitHub Releases instead."
+        )
 
     target_dir = Path(dest_dir) if dest_dir is not None else get_updates_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -281,7 +286,13 @@ def download_release_asset(
         raise
 
     computed_sha256 = hasher.hexdigest().lower()
-    if asset.sha256 and computed_sha256 != asset.sha256.lower():
+    if not asset.sha256:
+        part_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            "Update has no published SHA-256 checksum, so it cannot be verified. "
+            "Download it manually from GitHub Releases instead."
+        )
+    if computed_sha256 != asset.sha256.lower():
         part_path.unlink(missing_ok=True)
         raise RuntimeError(
             "Downloaded update failed SHA-256 integrity verification.\n"
