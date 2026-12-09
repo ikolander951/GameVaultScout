@@ -672,7 +672,8 @@ class SortPreviewDialog(QDialog):
 
         top_info = QLabel(
             f"Source: {self.target}\n"
-            f"ROM Root: {self.rom_root} (protected media junctions are never touched; deletes go to Recycle Bin only)"
+            f"ROM Root: {self.rom_root} (multi-disc sets use ES-DE <Title>.m3u\\ directory-as-file except 3do; "
+            "media junctions are never touched; deletes go to Recycle Bin only)"
         )
         top_info.setObjectName("mutedLabel")
         top_info.setWordWrap(True)

@@ -168,13 +168,16 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
             self.assertEqual(res.recycled, 1)
             self.assertEqual(res.skipped, 1)
 
-            # Flat single-disc AND flat multi-disc directly in roms\ps1\ (NO Title\ subfolder!)
+            # Single-disc stays flat directly in roms\ps1\
             self.assertTrue((roms / "ps1" / "Castlevania - Symphony of the Night (USA).chd").is_file())
-            self.assertTrue((roms / "ps1" / "Final Fantasy VII (USA) (Disc 1).chd").is_file())
-            self.assertTrue((roms / "ps1" / "Final Fantasy VII (USA) (Disc 2).chd").is_file())
-            self.assertTrue((roms / "ps1" / "Final Fantasy VII (USA) (Disc 3).chd").is_file())
-            self.assertFalse((roms / "ps1" / "Final Fantasy VII (USA)").exists())
-            m3u_path = roms / "ps1" / "Final Fantasy VII (USA).m3u"
+            # Multi-disc uses ES-DE directory-as-file: roms\ps1\<Title>.m3u\<Title>.m3u + discs (no loose discs in ps1\)
+            m3u_dir = roms / "ps1" / "Final Fantasy VII (USA).m3u"
+            self.assertTrue(m3u_dir.is_dir())
+            self.assertFalse((roms / "ps1" / "Final Fantasy VII (USA) (Disc 1).chd").exists())
+            self.assertTrue((m3u_dir / "Final Fantasy VII (USA) (Disc 1).chd").is_file())
+            self.assertTrue((m3u_dir / "Final Fantasy VII (USA) (Disc 2).chd").is_file())
+            self.assertTrue((m3u_dir / "Final Fantasy VII (USA) (Disc 3).chd").is_file())
+            m3u_path = m3u_dir / "Final Fantasy VII (USA).m3u"
             self.assertTrue(m3u_path.is_file())
             self.assertEqual(
                 m3u_path.read_text(encoding="utf-8").splitlines(),
@@ -203,7 +206,8 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
             self.assertEqual(actions.count("recycle"), 1)
             self.assertTrue(all(len(r["sha256"]) == 64 for r in rows))
 
-            # Undo last sort verifies hashes, replays moves, recycles generated .m3u, and reports full original path
+            # Undo last sort verifies hashes, replays moves, recycles generated .m3u, removes empty .m3u/ dir,
+            # and reports full original path for recycled items
             undo_res = ls.undo_last_sort(manifest_dir=tools, recycle_fn=fake_recycle)
             self.assertEqual(undo_res.errors, [])
             self.assertEqual(undo_res.restored_moves, 4)
@@ -214,6 +218,7 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
             self.assertTrue((ps1_stage / "Castlevania - Symphony of the Night (USA).chd").is_file())
             self.assertTrue((ps1_stage / "Final Fantasy VII (USA) (Disc 1).chd").is_file())
             self.assertFalse(m3u_path.exists())
+            self.assertFalse(m3u_dir.exists())
 
             # Second undo finds nothing left to undo
             undo_again = ls.undo_last_sort(manifest_dir=tools, recycle_fn=fake_recycle)
@@ -287,10 +292,13 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
             import hashlib
             short = hashlib.sha256(m3u_content.encode("utf-8")).hexdigest()[:8]
 
-            # Pre-populate both the main .m3u AND the first conflict slot with different content
-            existing_main = ps1_dir / "Chrono Cross (USA).m3u"
+            m3u_dir = ps1_dir / "Chrono Cross (USA).m3u"
+            m3u_dir.mkdir(parents=True)
+
+            # Pre-populate both the main .m3u AND the first conflict slot inside <Title>.m3u\ with different content
+            existing_main = m3u_dir / "Chrono Cross (USA).m3u"
             existing_main.write_text("custom-user-playlist\n", encoding="utf-8")
-            existing_c1 = ps1_dir / f"Chrono Cross (USA) [conflict-{short}].m3u"
+            existing_c1 = m3u_dir / f"Chrono Cross (USA) [conflict-{short}].m3u"
             existing_c1.write_text("earlier-conflict\n", encoding="utf-8")
 
             plan = ls.build_sort_plan(stage, roms, "ps1", audit_passed=True)
@@ -301,9 +309,29 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
             # Neither existing file was overwritten
             self.assertEqual(existing_main.read_text(encoding="utf-8"), "custom-user-playlist\n")
             self.assertEqual(existing_c1.read_text(encoding="utf-8"), "earlier-conflict\n")
-            c2 = ps1_dir / f"Chrono Cross (USA) [conflict-{short}-2].m3u"
+            c2 = m3u_dir / f"Chrono Cross (USA) [conflict-{short}-2].m3u"
             self.assertTrue(c2.is_file())
             self.assertEqual(c2.read_text(encoding="utf-8"), m3u_content)
+
+            # Also verify an existing regular FILE at ps1/<Title>.m3u is preserved (uses <Title> [conflict].m3u/)
+            stage2 = root / "stage2"
+            stage2.mkdir()
+            (stage2 / "Xenogears (USA) (Disc 1).chd").write_bytes(b"xg-d1")
+            (stage2 / "Xenogears (USA) (Disc 2).chd").write_bytes(b"xg-d2")
+            legacy_file = ps1_dir / "Xenogears (USA).m3u"
+            legacy_file.write_text("legacy-flat-playlist\n", encoding="utf-8")
+
+            plan2 = ls.build_sort_plan(stage2, roms, "ps1", audit_passed=True)
+            res2 = ls.execute_sort_plan(plan2, manifest_dir=tools, recycle_fn=lambda _p: None)
+            self.assertEqual(res2.errors, [])
+            self.assertEqual(res2.moved, 2)
+            self.assertEqual(res2.m3u_created, 1)
+            self.assertEqual(legacy_file.read_text(encoding="utf-8"), "legacy-flat-playlist\n")
+            conflict_dir = ps1_dir / "Xenogears (USA) [conflict].m3u"
+            self.assertTrue(conflict_dir.is_dir())
+            self.assertTrue((conflict_dir / "Xenogears (USA) [conflict].m3u").is_file())
+            self.assertTrue((conflict_dir / "Xenogears (USA) (Disc 1).chd").is_file())
+            self.assertTrue((conflict_dir / "Xenogears (USA) (Disc 2).chd").is_file())
 
     def test_undo_verifies_sha256_and_skips_modified_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -318,10 +346,11 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
             plan = ls.build_sort_plan(stage, roms, "ps1", audit_passed=True)
             ls.execute_sort_plan(plan, manifest_dir=tools, recycle_fn=lambda _p: None)
 
-            # Tamper with Disc 2 and the .m3u after sort
-            tampered_disc2 = roms / "ps1" / "Parasite Eve (USA) (Disc 2).chd"
+            # Tamper with Disc 2 and the .m3u inside Parasite Eve (USA).m3u\ after sort
+            pe_dir = roms / "ps1" / "Parasite Eve (USA).m3u"
+            tampered_disc2 = pe_dir / "Parasite Eve (USA) (Disc 2).chd"
             tampered_disc2.write_bytes(b"USER_EDITED_OR_CORRUPTED")
-            tampered_m3u = roms / "ps1" / "Parasite Eve (USA).m3u"
+            tampered_m3u = pe_dir / "Parasite Eve (USA).m3u"
             tampered_m3u.write_text("user edited playlist\n", encoding="utf-8")
 
             recycled: list[Path] = []
@@ -330,9 +359,10 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
             self.assertEqual(undo_res.recycled_m3u, 0)
             self.assertEqual(undo_res.skipped_mismatches, 2)
             self.assertTrue(any("SHA-256 mismatch" in e for e in undo_res.errors))
-            # Unmodified Disc 1 restored; tampered Disc 2 & .m3u left untouched
+            # Unmodified Disc 1 restored; tampered Disc 2, .m3u, and non-empty .m3u/ dir left untouched
             self.assertTrue((stage / "Parasite Eve (USA) (Disc 1).chd").is_file())
             self.assertFalse((stage / "Parasite Eve (USA) (Disc 2).chd").exists())
+            self.assertTrue(pe_dir.is_dir())
             self.assertEqual(tampered_disc2.read_bytes(), b"USER_EDITED_OR_CORRUPTED")
             self.assertEqual(tampered_m3u.read_text(encoding="utf-8"), "user edited playlist\n")
             self.assertEqual(recycled, [])

@@ -917,6 +917,8 @@ def build_sort_plan(
     # Multi-disc sets: >= 2 discs sharing (subfolder, base_title), never for 3do
     pending_m3u: list[SortPlanItem] = []
     m3u_created_groups: set[tuple[str, str]] = set()
+    group_m3u_dirs: dict[tuple[str, str], tuple[Path, bool]] = {}
+    group_resolved_disc_names: dict[tuple[str, str], list[str]] = {}
     sys_dir = rom_root / norm_sys
 
     for fp, tag_cls, bpc_match, non_game_cat, disc_title in preliminary:
@@ -930,8 +932,28 @@ def build_sort_plan(
             and len(disc_groups.get((tag_cls.subfolder, disc_title), [])) >= 2
         )
 
-        # Keep ALL folders flat: both discs and <Title>.m3u live directly in base_dir (no Title\ subfolder)
-        intended_dest = base_dir / fp.name
+        # Flat folders for single-disc games and 3do; ES-DE directory-as-file `<Title>.m3u\` for multi-disc sets
+        m3u_dir_conflict = False
+        if is_multidisc and disc_title is not None:
+            group_key = (tag_cls.subfolder, disc_title)
+            if group_key not in group_m3u_dirs:
+                cand_dir = base_dir / f"{disc_title}.m3u"
+                if cand_dir.is_file():
+                    m3u_dir_conflict = True
+                    counter = 1
+                    while True:
+                        suffix = " [conflict]" if counter == 1 else f" [conflict-{counter}]"
+                        alt = base_dir / f"{disc_title}{suffix}.m3u"
+                        if not alt.is_file():
+                            cand_dir = alt
+                            break
+                        counter += 1
+                group_m3u_dirs[group_key] = (cand_dir, m3u_dir_conflict)
+            dest_dir, m3u_dir_conflict = group_m3u_dirs[group_key]
+        else:
+            dest_dir = base_dir
+
+        intended_dest = dest_dir / fp.name
         assert_not_media_path(rom_root, norm_sys, intended_dest)
 
         if bpc_match:
@@ -971,7 +993,10 @@ def build_sort_plan(
 
         rule_txt = tag_cls.rule_label
         if is_multidisc and disc_title is not None:
-            rule_txt = f"{rule_txt} (flat multi-disc -> {disc_title}.m3u)"
+            rule_txt = f"{rule_txt} (ES-DE multi-disc -> {dest_dir.name}/)"
+            if m3u_dir_conflict:
+                rule_txt = f"{rule_txt} · existing file '{disc_title}.m3u' preserved"
+            group_resolved_disc_names.setdefault((tag_cls.subfolder, disc_title), []).append(resolved_dest.name)
         elif norm_sys in NO_M3U_SYSTEMS and disc_title is not None:
             rule_txt = f"{rule_txt} (flat 3DO disc — no .m3u)"
         if conflict_reason:
@@ -985,35 +1010,40 @@ def build_sort_plan(
                 rule=rule_txt,
                 subfolder=tag_cls.subfolder,
                 system_id=norm_sys,
-                flagged=(action == "move_conflict"),
+                flagged=(action == "move_conflict" or m3u_dir_conflict),
                 flag_reason=conflict_reason,
                 sha256=src_sha,
                 user_choice="skip" if action == "skip_duplicate" else "sort",
             )
         )
 
-        # Queue flat <Title>.m3u playlist directly in base_dir once per multi-disc group (never for 3do)
-        if is_multidisc and disc_title is not None:
-            group_key = (tag_cls.subfolder, disc_title)
-            if group_key not in m3u_created_groups:
-                m3u_created_groups.add(group_key)
-                group_files = disc_groups[group_key]
-                m3u_dest = base_dir / f"{disc_title}.m3u"
-                assert_not_media_path(rom_root, norm_sys, m3u_dest)
-                m3u_body = build_m3u_content([gf.name for gf in group_files])
-                pending_m3u.append(
-                    SortPlanItem(
-                        source=fp.parent,
-                        destination=m3u_dest,
-                        action="create_m3u",
-                        rule=f"Build flat multi-disc playlist ({len(group_files)} discs)",
-                        subfolder=tag_cls.subfolder,
-                        system_id=norm_sys,
-                        sha256=hashlib.sha256(m3u_body.encode("utf-8")).hexdigest(),
-                        m3u_content=m3u_body,
-                        user_choice="sort",
-                    )
-                )
+    # Queue ES-DE directory-as-file `<Title>.m3u/<Title>.m3u` playlist once per multi-disc group (never for 3do)
+    for group_key, (m3u_dir, m3u_dir_conflict) in group_m3u_dirs.items():
+        if group_key in m3u_created_groups:
+            continue
+        m3u_created_groups.add(group_key)
+        subfolder, disc_title = group_key
+        disc_names = group_resolved_disc_names.get(group_key) or [gf.name for gf in disc_groups[group_key]]
+        m3u_dest = m3u_dir / m3u_dir.name
+        assert_not_media_path(rom_root, norm_sys, m3u_dest)
+        m3u_body = build_m3u_content(disc_names)
+        rule_desc = f"ES-DE directory-as-file playlist ({len(disc_names)} discs -> {m3u_dir.name}/{m3u_dir.name})"
+        if m3u_dir_conflict:
+            rule_desc += f" · existing file '{disc_title}.m3u' preserved"
+        pending_m3u.append(
+            SortPlanItem(
+                source=disc_groups[group_key][0].parent,
+                destination=m3u_dest,
+                action="create_m3u",
+                rule=rule_desc,
+                subfolder=subfolder,
+                system_id=norm_sys,
+                flagged=m3u_dir_conflict,
+                sha256=hashlib.sha256(m3u_body.encode("utf-8")).hexdigest(),
+                m3u_content=m3u_body,
+                user_choice="sort",
+            )
+        )
 
     plan.items.extend(pending_m3u)
     return plan
@@ -1206,6 +1236,8 @@ def undo_last_sort(
     undo_res = UndoResult(manifest_path=target_manifest, batch_timestamp=last_ts)
     undo_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
+    m3u_dirs_to_prune: set[Path] = set()
+
     for row in reversed(batch_rows):
         act = row.get("action", "")
         src = Path(row["source"]) if row.get("source") else None
@@ -1226,6 +1258,8 @@ def undo_last_sort(
                             continue
                     recycle_fn(dst)
                     undo_res.recycled_m3u += 1
+                    if dst.parent.name.lower().endswith(".m3u"):
+                        m3u_dirs_to_prune.add(dst.parent)
             except Exception as exc:
                 undo_res.errors.append(f"Could not recycle generated playlist {dst}: {exc}")
 
@@ -1248,6 +1282,8 @@ def undo_last_sort(
                     continue
                 _verified_move_no_overwrite(dst, src, expected_sha256=expected_sha)
                 undo_res.restored_moves += 1
+                if dst.parent.name.lower().endswith(".m3u"):
+                    m3u_dirs_to_prune.add(dst.parent)
             except Exception as exc:
                 undo_res.errors.append(f"Failed to restore {dst} -> {src}: {exc}")
 
@@ -1255,6 +1291,14 @@ def undo_last_sort(
             undo_res.recycled_notes.append(
                 f"Restore from Windows Recycle Bin: {src}"
             )
+
+    # Clean up empty ES-DE `<Title>.m3u\` directories left behind after undo (never non-empty dirs)
+    for m3u_dir in m3u_dirs_to_prune:
+        try:
+            if m3u_dir.is_dir() and not any(m3u_dir.iterdir()):
+                m3u_dir.rmdir()
+        except OSError:
+            pass
 
     append_manifest_row(target_manifest, undo_ts, "undo_batch", "", last_ts, "")
     return undo_res
