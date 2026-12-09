@@ -205,7 +205,7 @@ def _http_get_json(url: str, timeout: int = 15) -> dict:
         try:
             from curl_cffi import requests as cffi_requests
 
-            resp = cffi_requests.get(url, headers=headers, timeout=timeout, impersonate="chrome")
+            resp = cffi_requests.get(url, headers=headers, timeout=timeout)
             if resp.status_code == 404:
                 raise RuntimeError("No published releases found on GitHub yet.")
             if resp.status_code == 403:

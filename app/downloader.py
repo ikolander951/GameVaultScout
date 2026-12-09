@@ -14,6 +14,7 @@ from PySide6.QtCore import QThread, Signal
 from app_paths import get_app_root
 from scraper import ScrapedItem, UniversalGameScraper
 from security_audit import AuditReport, GameSecurityAuditor
+from site_profiles import AdaptiveHostController, RobotsPolicyCache, SiteProfileManager
 
 
 def safe_filename(name: str) -> str:
@@ -81,6 +82,7 @@ class DownloadAndAuditWorker(QThread):
     """
 
     status_changed = Signal(str)
+    crawl_status_changed = Signal(str)
     progress_changed = Signal(int, int)  # downloaded_bytes, total_bytes
     audit_ready = Signal(object)         # AuditReport
     failed = Signal(str)
@@ -93,6 +95,9 @@ class DownloadAndAuditWorker(QThread):
         vt_api_key: str = "",
         run_defender: bool = True,
         auto_extract: bool = True,
+        site_profiles: Optional[SiteProfileManager] = None,
+        controller: Optional[AdaptiveHostController] = None,
+        robots_cache: Optional[RobotsPolicyCache] = None,
     ) -> None:
         super().__init__()
         self.item = item
@@ -101,16 +106,26 @@ class DownloadAndAuditWorker(QThread):
         self.vt_api_key = vt_api_key
         self.run_defender = run_defender
         self.auto_extract = auto_extract
+        self.site_profiles = site_profiles or SiteProfileManager()
+        self.controller = controller or AdaptiveHostController()
+        self.robots_cache = robots_cache or RobotsPolicyCache()
         self._cancelled = False
 
     def cancel(self) -> None:
         self._cancelled = True
 
     def run(self) -> None:
-        scraper = UniversalGameScraper()
+        scraper = UniversalGameScraper(
+            site_profiles=self.site_profiles,
+            controller=self.controller,
+            robots_cache=self.robots_cache,
+            status_cb=lambda msg: self.crawl_status_changed.emit(msg),
+        )
         try:
             self.status_changed.emit(f"Resolving {self.item.hoster} link...")
             direct_url, extra_headers = scraper.resolve_direct_url(self.item)
+            dl_profile = self.site_profiles.get_profile_for_url(direct_url)
+            self.crawl_status_changed.emit(self.controller.format_status(direct_url, dl_profile))
 
             folder_name = safe_filename(Path(self.item.title).stem or self.item.title)[:80]
             stage_dir = self.quarantine_root / folder_name
@@ -123,26 +138,27 @@ class DownloadAndAuditWorker(QThread):
                 headers["Range"] = f"bytes={existing}-"
 
             self.status_changed.emit("Downloading to quarantine...")
-            resp = scraper.get(direct_url, stream=True, extra_headers=headers)
+            with self.controller.acquire_download_slot(direct_url, dl_profile):
+                resp = scraper.get(direct_url, stream=True, extra_headers=headers)
 
-            final_name = self._resolve_filename(resp, direct_url, self.item.title)
-            final_path = stage_dir / final_name
+                final_name = self._resolve_filename(resp, direct_url, self.item.title)
+                final_path = stage_dir / final_name
 
-            resumed = resp.status_code == 206
-            mode = "ab" if resumed else "wb"
-            done = existing if resumed else 0
-            clen = int(resp.headers.get("Content-Length", 0))
-            total = (done + clen) if resumed else clen
+                resumed = resp.status_code == 206
+                mode = "ab" if resumed else "wb"
+                done = existing if resumed else 0
+                clen = int(resp.headers.get("Content-Length", 0))
+                total = (done + clen) if resumed else clen
 
-            with open(part_path, mode) as f:
-                for chunk in resp.iter_content(chunk_size=256 * 1024):
-                    if self._cancelled:
-                        raise RuntimeError("Download cancelled.")
-                    if not chunk:
-                        continue
-                    f.write(chunk)
-                    done += len(chunk)
-                    self.progress_changed.emit(done, total)
+                with open(part_path, mode) as f:
+                    for chunk in resp.iter_content(chunk_size=256 * 1024):
+                        if self._cancelled:
+                            raise RuntimeError("Download cancelled.")
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        done += len(chunk)
+                        self.progress_changed.emit(done, total)
 
             os.replace(part_path, final_path)
 

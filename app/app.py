@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QStackedWidget,
     QSystemTrayIcon,
     QTableWidget,
@@ -69,6 +70,14 @@ from app_paths import (
 from downloader import DownloadAndAuditWorker, StandaloneAuditWorker, find_7z_executable
 from scraper import ScrapedItem, UniversalGameScraper
 from security_audit import AuditFinding, AuditReport, GameSecurityAuditor
+from site_profiles import (
+    HONEST_USER_AGENT,
+    AdaptiveHostController,
+    RobotsPolicyCache,
+    SiteProfile,
+    SiteProfileManager,
+    normalize_host,
+)
 from system_profiles import SYSTEM_PROFILES, detect_system_from_text
 from ui_icons import get_icon, get_pixmap
 from updater import (
@@ -170,19 +179,242 @@ def _apply_app_metadata_and_icon(qt_app: QApplication) -> QIcon:
 
 class ScrapeWorker(QThread):
     finished_items = Signal(list)
+    crawl_status = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, url: str) -> None:
+    def __init__(
+        self,
+        url: str,
+        site_profiles: Optional[SiteProfileManager] = None,
+        controller: Optional[AdaptiveHostController] = None,
+        robots_cache: Optional[RobotsPolicyCache] = None,
+    ) -> None:
         super().__init__()
         self.url = url
+        self.site_profiles = site_profiles or SiteProfileManager()
+        self.controller = controller or AdaptiveHostController()
+        self.robots_cache = robots_cache or RobotsPolicyCache()
 
     def run(self) -> None:
         try:
-            scraper = UniversalGameScraper()
+            scraper = UniversalGameScraper(
+                site_profiles=self.site_profiles,
+                controller=self.controller,
+                robots_cache=self.robots_cache,
+                status_cb=lambda msg: self.crawl_status.emit(msg),
+            )
             items = scraper.scrape_url(self.url, include_subpages=True)
             self.finished_items.emit(items)
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+class SiteProfileDialog(QDialog):
+    def __init__(
+        self,
+        parent: QWidget,
+        profile: Optional[SiteProfile] = None,
+        app_icon: Optional[QIcon] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._editing_builtin = bool(profile and profile.builtin)
+        self._cookie_revealed = False
+        self.result_profile: Optional[SiteProfile] = None
+
+        self.setWindowTitle("Edit Site Profile" if profile else "Add Site Profile")
+        self.setMinimumWidth(560)
+        if app_icon and not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(10)
+
+        note = QLabel(
+            f"Profiles match exact hostnames and subdomains (e.g. archive.org matches *.archive.org). "
+            f"User-Agent is always {HONEST_USER_AGENT}."
+        )
+        note.setObjectName("mutedLabel")
+        note.setWordWrap(True)
+        root.addWidget(note)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(8)
+
+        self.host_input = QLineEdit(profile.host if profile else "")
+        self.host_input.setPlaceholderText("e.g. archive.org or example.org")
+        if self._editing_builtin:
+            self.host_input.setReadOnly(True)
+            self.host_input.setToolTip("Built-in hostname cannot be renamed; you can still tune its settings.")
+
+        self.concurrency_spin = QSpinBox()
+        self.concurrency_spin.setRange(1, 16)
+        self.concurrency_spin.setValue(profile.max_concurrent_downloads if profile else 2)
+
+        self.delay_spin = QSpinBox()
+        self.delay_spin.setRange(0, 300000)
+        self.delay_spin.setSingleStep(100)
+        self.delay_spin.setSuffix(" ms")
+        self.delay_spin.setValue(profile.request_delay_ms if profile else 500)
+
+        self.retries_spin = QSpinBox()
+        self.retries_spin.setRange(0, 10)
+        self.retries_spin.setValue(profile.max_retries if profile else 3)
+
+        self.backoff_spin = QSpinBox()
+        self.backoff_spin.setRange(100, 120000)
+        self.backoff_spin.setSingleStep(250)
+        self.backoff_spin.setSuffix(" ms")
+        self.backoff_spin.setValue(profile.backoff_base_ms if profile else 1000)
+
+        self.timeout_spin = QSpinBox()
+        self.timeout_spin.setRange(5, 300)
+        self.timeout_spin.setSuffix(" s")
+        self.timeout_spin.setValue(profile.timeout_s if profile else 25)
+
+        self.depth_spin = QSpinBox()
+        self.depth_spin.setRange(0, 10)
+        self.depth_spin.setValue(profile.max_crawl_depth if profile else 2)
+
+        grid.addWidget(QLabel("Hostname:"), 0, 0)
+        grid.addWidget(self.host_input, 0, 1, 1, 3)
+
+        grid.addWidget(QLabel("Max Concurrent Downloads:"), 1, 0)
+        grid.addWidget(self.concurrency_spin, 1, 1)
+        grid.addWidget(QLabel("Request Delay (with jitter):"), 1, 2)
+        grid.addWidget(self.delay_spin, 1, 3)
+
+        grid.addWidget(QLabel("Max Retries:"), 2, 0)
+        grid.addWidget(self.retries_spin, 2, 1)
+        grid.addWidget(QLabel("Backoff Base:"), 2, 2)
+        grid.addWidget(self.backoff_spin, 2, 3)
+
+        grid.addWidget(QLabel("Timeout:"), 3, 0)
+        grid.addWidget(self.timeout_spin, 3, 1)
+        grid.addWidget(QLabel("Max Crawl Depth:"), 3, 2)
+        grid.addWidget(self.depth_spin, 3, 3)
+        root.addLayout(grid)
+
+        self.adaptive_chk = QCheckBox(
+            "Adaptive backoff (on 429/503 or repeated timeouts, double delay & drop concurrency to 1; ease back after 20 clean requests; honour Retry-After)"
+        )
+        self.adaptive_chk.setChecked(profile.adaptive_mode if profile else True)
+        root.addWidget(self.adaptive_chk)
+
+        self.robots_chk = QCheckBox("Respect robots.txt (recommended)")
+        self.robots_chk.setChecked(profile.respect_robots_txt if profile else True)
+        root.addWidget(self.robots_chk)
+
+        ext_lbl = QLabel("Allowed File Extensions (optional, comma-separated, e.g. .zip, .iso, .chd)")
+        ext_lbl.setObjectName("mutedLabel")
+        self.ext_input = QLineEdit(", ".join(profile.file_extensions) if profile else "")
+        self.ext_input.setPlaceholderText("Leave blank to allow all known game & archive extensions")
+        root.addWidget(ext_lbl)
+        root.addWidget(self.ext_input)
+
+        pat_row = QHBoxLayout()
+        pat_row.setSpacing(10)
+        inc_col = QVBoxLayout()
+        inc_lbl = QLabel("Include URL Patterns (one per line)")
+        inc_lbl.setObjectName("mutedLabel")
+        self.include_edit = QPlainTextEdit("\n".join(profile.include_patterns) if profile else "")
+        self.include_edit.setMaximumHeight(68)
+        inc_col.addWidget(inc_lbl)
+        inc_col.addWidget(self.include_edit)
+
+        exc_col = QVBoxLayout()
+        exc_lbl = QLabel("Exclude URL Patterns (one per line)")
+        exc_lbl.setObjectName("mutedLabel")
+        self.exclude_edit = QPlainTextEdit("\n".join(profile.exclude_patterns) if profile else "")
+        self.exclude_edit.setMaximumHeight(68)
+        exc_col.addWidget(exc_lbl)
+        exc_col.addWidget(self.exclude_edit)
+        pat_row.addLayout(inc_col, 1)
+        pat_row.addLayout(exc_col, 1)
+        root.addLayout(pat_row)
+
+        hdr_lbl = QLabel("Optional Custom Headers (Header-Name: Value per line; User-Agent cannot be overridden)")
+        hdr_lbl.setObjectName("mutedLabel")
+        hdr_lines = [f"{k}: {v}" for k, v in (profile.headers.items() if profile else ())]
+        self.headers_edit = QPlainTextEdit("\n".join(hdr_lines))
+        self.headers_edit.setMaximumHeight(62)
+        root.addWidget(hdr_lbl)
+        root.addWidget(self.headers_edit)
+
+        cookie_lbl = QLabel("Optional Cookies (encrypted at rest with Windows DPAPI — never stored in plain text)")
+        cookie_lbl.setObjectName("mutedLabel")
+        cookie_row = QHBoxLayout()
+        cookie_row.setSpacing(6)
+        self.cookies_input = QLineEdit(profile.cookies if profile else "")
+        self.cookies_input.setEchoMode(QLineEdit.Password)
+        self.cookies_input.setPlaceholderText("Optional Cookie header value (e.g. session=abc; token=xyz)")
+        self.cookie_eye_btn = QPushButton("Show")
+        self.cookie_eye_btn.setCursor(Qt.PointingHandCursor)
+        self.cookie_eye_btn.clicked.connect(self._toggle_cookie_echo)
+        cookie_row.addWidget(self.cookies_input, 1)
+        cookie_row.addWidget(self.cookie_eye_btn)
+        root.addWidget(cookie_lbl)
+        root.addLayout(cookie_row)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setCursor(Qt.PointingHandCursor)
+        cancel_btn.clicked.connect(self.reject)
+        save_btn = QPushButton("Save Site Profile")
+        save_btn.setObjectName("primaryBtn")
+        save_btn.setCursor(Qt.PointingHandCursor)
+        save_btn.clicked.connect(self._on_save)
+        btns.addStretch(1)
+        btns.addWidget(cancel_btn)
+        btns.addWidget(save_btn)
+        root.addLayout(btns)
+
+    def _toggle_cookie_echo(self) -> None:
+        self._cookie_revealed = not self._cookie_revealed
+        self.cookies_input.setEchoMode(QLineEdit.Normal if self._cookie_revealed else QLineEdit.Password)
+        self.cookie_eye_btn.setText("Hide" if self._cookie_revealed else "Show")
+
+    def _on_save(self) -> None:
+        host = normalize_host(self.host_input.text())
+        if not host:
+            QMessageBox.warning(self, "Invalid Hostname", "Enter a valid hostname such as archive.org or example.org.")
+            return
+
+        headers: dict[str, str] = {}
+        for line in self.headers_edit.toPlainText().splitlines():
+            line = line.strip()
+            if not line or ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            k = k.strip()
+            v = v.strip()
+            if k and v and k.lower() not in ("user-agent", "cookie"):
+                headers[k] = v
+
+        exts = [tok.strip() for tok in self.ext_input.text().split(",") if tok.strip()]
+        includes = [ln.strip() for ln in self.include_edit.toPlainText().splitlines() if ln.strip()]
+        excludes = [ln.strip() for ln in self.exclude_edit.toPlainText().splitlines() if ln.strip()]
+
+        self.result_profile = SiteProfile(
+            host=host,
+            max_concurrent_downloads=self.concurrency_spin.value(),
+            request_delay_ms=self.delay_spin.value(),
+            max_retries=self.retries_spin.value(),
+            backoff_base_ms=self.backoff_spin.value(),
+            timeout_s=self.timeout_spin.value(),
+            max_crawl_depth=self.depth_spin.value(),
+            include_patterns=includes,
+            exclude_patterns=excludes,
+            file_extensions=exts,
+            headers=headers,
+            cookies=self.cookies_input.text().strip(),
+            adaptive_mode=self.adaptive_chk.isChecked(),
+            respect_robots_txt=self.robots_chk.isChecked(),
+            builtin=self._editing_builtin,
+        )
+        self.accept()
 
 
 class UpdateDialog(QDialog):
@@ -389,6 +621,9 @@ class GameVaultScoutWindow(QMainWindow):
 
         self.config_path = get_config_path()
         self.config = self._load_config()
+        self.site_profiles = SiteProfileManager.from_config_dict(self.config.get("site_profiles"))
+        self.crawl_controller = AdaptiveHostController()
+        self.robots_cache = RobotsPolicyCache()
         w = max(980, min(3840, int(self.config.get("window_width", 1240))))
         h = max(640, min(2160, int(self.config.get("window_height", 800))))
         self.resize(w, h)
@@ -618,6 +853,8 @@ class GameVaultScoutWindow(QMainWindow):
         self.results_table.viewport().update()
         self.findings_table.viewport().update()
         self.vault_table.viewport().update()
+        if hasattr(self, "sites_table"):
+            self.sites_table.viewport().update()
 
         if save and self._persist_state:
             self.config["theme_mode"] = norm
@@ -826,6 +1063,7 @@ class GameVaultScoutWindow(QMainWindow):
             "desktop_notifications": True,
             "auto_check_updates": True,
             "skipped_update_version": "",
+            "site_profiles": {},
             "theme_mode": "system",
             "window_width": 1240,
             "window_height": 800,
@@ -1064,9 +1302,15 @@ class GameVaultScoutWindow(QMainWindow):
         action_row.addStretch(1)
         layout.addLayout(action_row)
 
+        status_bar_row = QHBoxLayout()
+        status_bar_row.setSpacing(12)
         self.scrape_status = QLabel("Paste any URL and click Scrape URL.")
         self.scrape_status.setObjectName("mutedLabel")
-        layout.addWidget(self.scrape_status)
+        self.scout_crawl_status = QLabel(f"UA: {HONEST_USER_AGENT} · Adaptive backoff ready")
+        self.scout_crawl_status.setObjectName("mutedLabel")
+        status_bar_row.addWidget(self.scrape_status, 1)
+        status_bar_row.addWidget(self.scout_crawl_status, 0, Qt.AlignRight)
+        layout.addLayout(status_bar_row)
 
         # Download Telemetry Banner
         self.download_banner = DownloadTelemetryBar()
@@ -1581,7 +1825,67 @@ class GameVaultScoutWindow(QMainWindow):
         sl.addLayout(save_row)
         sw_layout.addWidget(sec_sec)
 
-        # Section 4: Automatic Updates
+        # Section 4: Sites (Per-site crawl profiles)
+        sites_sec = QFrame()
+        sites_sec.setObjectName("settingSection")
+        sites_sec.setMaximumWidth(860)
+        stl = QVBoxLayout(sites_sec)
+        stl.setContentsMargins(16, 12, 16, 12)
+        stl.setSpacing(8)
+        st_title = QLabel("Sites")
+        st_title.setObjectName("sectionTitle")
+        st_sub = QLabel(
+            f"Per-site crawl settings matched by hostname & subdomains. "
+            f"Honest User-Agent: {HONEST_USER_AGENT}. Cookies are stored encrypted with Windows DPAPI."
+        )
+        st_sub.setObjectName("mutedLabel")
+        st_sub.setWordWrap(True)
+        stl.addWidget(st_title)
+        stl.addWidget(st_sub)
+
+        self.sites_table = QTableWidget(0, 8)
+        self.sites_table.setHorizontalHeaderLabels(
+            ["Host", "Concurrency", "Delay (ms)", "Retries", "Timeout", "Depth", "Adaptive", "robots.txt"]
+        )
+        self.sites_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in range(1, 8):
+            self.sites_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.sites_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.sites_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.sites_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.sites_table.setAlternatingRowColors(True)
+        self.sites_table.setShowGrid(False)
+        self.sites_table.verticalHeader().setVisible(False)
+        self.sites_table.verticalHeader().setDefaultSectionSize(34)
+        self.sites_table.setMinimumHeight(140)
+        self.sites_table.cellDoubleClicked.connect(lambda _r, _c: self._edit_selected_site_profile())
+        self.sites_table.itemSelectionChanged.connect(self._update_site_buttons_state)
+        stl.addWidget(self.sites_table)
+
+        st_btns = QHBoxLayout()
+        st_btns.setSpacing(8)
+        self.add_site_btn = QPushButton("Add Site...")
+        self.add_site_btn.setObjectName("primaryBtn")
+        self.add_site_btn.setCursor(Qt.PointingHandCursor)
+        self.add_site_btn.clicked.connect(self._add_site_profile)
+
+        self.edit_site_btn = QPushButton("Edit Site...")
+        self.edit_site_btn.setCursor(Qt.PointingHandCursor)
+        self.edit_site_btn.clicked.connect(self._edit_selected_site_profile)
+
+        self.remove_site_btn = QPushButton("Remove / Reset")
+        self.remove_site_btn.setCursor(Qt.PointingHandCursor)
+        self.remove_site_btn.clicked.connect(self._remove_selected_site_profile)
+
+        st_btns.addWidget(self.add_site_btn)
+        st_btns.addWidget(self.edit_site_btn)
+        st_btns.addWidget(self.remove_site_btn)
+        st_btns.addStretch(1)
+        stl.addLayout(st_btns)
+        sw_layout.addWidget(sites_sec)
+        self._render_sites_table()
+
+        # Section 5: Automatic Updates
         upd_sec = QFrame()
         upd_sec.setObjectName("settingSection")
         upd_sec.setMaximumWidth(860)
@@ -1675,6 +1979,97 @@ class GameVaultScoutWindow(QMainWindow):
         self._vt_revealed = not self._vt_revealed
         self.vt_key_input.setEchoMode(QLineEdit.Normal if self._vt_revealed else QLineEdit.Password)
         self.vt_eye_btn.setIcon(get_icon("eye_off" if self._vt_revealed else "eye", self._palette.text_secondary, 16))
+
+    # ------------------------------------------------------------------
+    # Settings -> Sites Table Handlers
+    # ------------------------------------------------------------------
+    def _persist_site_profiles(self) -> None:
+        try:
+            self.config["site_profiles"] = self.site_profiles.to_config_dict()
+        except Exception as exc:
+            QMessageBox.warning(self, "Could Not Save Site Profiles", str(exc))
+            return
+        self._write_config_file()
+        self._render_sites_table()
+
+    def _render_sites_table(self) -> None:
+        profiles = self.site_profiles.list_profiles()
+        self.sites_table.setRowCount(len(profiles))
+        for r, prof in enumerate(profiles):
+            host_label = f"{prof.host} (built-in)" if prof.builtin else prof.host
+            host_item = QTableWidgetItem(host_label)
+            host_item.setData(Qt.UserRole, prof.host)
+            cookie_txt = "DPAPI encrypted" if prof.cookies else "None"
+            host_item.setToolTip(
+                f"Host: {prof.host}\n"
+                f"Include patterns: {len(prof.include_patterns)} · Exclude patterns: {len(prof.exclude_patterns)}\n"
+                f"Extensions: {', '.join(prof.file_extensions) or 'All known'}\n"
+                f"Custom headers: {len(prof.headers)} · Cookies: {cookie_txt}"
+            )
+            self.sites_table.setItem(r, 0, host_item)
+            self.sites_table.setItem(r, 1, QTableWidgetItem(str(prof.max_concurrent_downloads)))
+            self.sites_table.setItem(r, 2, QTableWidgetItem(str(prof.request_delay_ms)))
+            self.sites_table.setItem(r, 3, QTableWidgetItem(str(prof.max_retries)))
+            self.sites_table.setItem(r, 4, QTableWidgetItem(f"{prof.timeout_s}s"))
+            self.sites_table.setItem(r, 5, QTableWidgetItem(str(prof.max_crawl_depth)))
+            self.sites_table.setItem(r, 6, QTableWidgetItem("On" if prof.adaptive_mode else "Off"))
+            self.sites_table.setItem(r, 7, QTableWidgetItem("On" if prof.respect_robots_txt else "Off"))
+        self._update_site_buttons_state()
+
+    def _selected_site_host(self) -> Optional[str]:
+        row = self.sites_table.currentRow()
+        if row < 0:
+            return None
+        cell = self.sites_table.item(row, 0)
+        return str(cell.data(Qt.UserRole)) if cell else None
+
+    def _update_site_buttons_state(self) -> None:
+        host = self._selected_site_host()
+        has_sel = bool(host)
+        self.edit_site_btn.setEnabled(has_sel)
+        self.remove_site_btn.setEnabled(has_sel)
+        if host:
+            prof = self.site_profiles.get_exact(host)
+            self.remove_site_btn.setText("Reset to Default" if (prof and prof.builtin) else "Remove Site")
+
+    def _add_site_profile(self) -> None:
+        dlg = SiteProfileDialog(self, profile=None, app_icon=self._app_icon)
+        if dlg.exec() == QDialog.Accepted and dlg.result_profile is not None:
+            self.site_profiles.set_profile(dlg.result_profile)
+            self._persist_site_profiles()
+            self.toast.show_toast(f"Saved crawl profile for {dlg.result_profile.host}", tone="success")
+
+    def _edit_selected_site_profile(self) -> None:
+        host = self._selected_site_host()
+        if not host:
+            return
+        prof = self.site_profiles.get_exact(host)
+        if prof is None:
+            return
+        dlg = SiteProfileDialog(self, profile=prof, app_icon=self._app_icon)
+        if dlg.exec() == QDialog.Accepted and dlg.result_profile is not None:
+            self.site_profiles.set_profile(dlg.result_profile)
+            self._persist_site_profiles()
+            self.toast.show_toast(f"Updated crawl profile for {dlg.result_profile.host}", tone="success")
+
+    def _remove_selected_site_profile(self) -> None:
+        host = self._selected_site_host()
+        if not host:
+            return
+        prof = self.site_profiles.get_exact(host)
+        action = "Reset built-in profile" if (prof and prof.builtin) else "Remove site profile"
+        ans = QMessageBox.question(
+            self,
+            action,
+            f"{action} for '{host}'?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        self.site_profiles.remove_profile(host)
+        self._persist_site_profiles()
+        self.toast.show_toast(f"{action}: {host}", tone="info")
 
     def _refresh_runtime_status_card(self, notify: bool = False) -> None:
         mode = "Portable (data/)" if is_portable_mode() else "Installed (AppData)"
@@ -2000,13 +2395,24 @@ class GameVaultScoutWindow(QMainWindow):
             self.url_input.setText(url)
 
         self._record_recent_url(url)
+        matched_prof = self.site_profiles.get_profile_for_url(url)
+        self.scout_crawl_status.setText(self.crawl_controller.format_status(url, matched_prof))
         self.scrape_btn.setEnabled(False)
         self.scrape_status.setText(f"Scraping {url} ...")
         self.scout_summary_lbl.setText("Scraping...")
-        self.scrape_worker = ScrapeWorker(url)
+        self.scrape_worker = ScrapeWorker(
+            url,
+            site_profiles=self.site_profiles,
+            controller=self.crawl_controller,
+            robots_cache=self.robots_cache,
+        )
+        self.scrape_worker.crawl_status.connect(self._on_crawl_status_update)
         self.scrape_worker.finished_items.connect(self._on_scrape_done)
         self.scrape_worker.failed.connect(self._on_scrape_failed)
         self.scrape_worker.start()
+
+    def _on_crawl_status_update(self, status_text: str) -> None:
+        self.scout_crawl_status.setText(status_text)
 
     def _on_scrape_done(self, items: list[ScrapedItem]) -> None:
         self.scrape_btn.setEnabled(True)
@@ -2216,8 +2622,12 @@ class GameVaultScoutWindow(QMainWindow):
             vt_api_key=self.vt_key_input.text().strip(),
             run_defender=self.defender_chk.isChecked(),
             auto_extract=self.extract_chk.isChecked(),
+            site_profiles=self.site_profiles,
+            controller=self.crawl_controller,
+            robots_cache=self.robots_cache,
         )
         self.dl_worker.status_changed.connect(self._on_dl_status)
+        self.dl_worker.crawl_status_changed.connect(self._on_crawl_status_update)
         self.dl_worker.progress_changed.connect(self._on_dl_progress)
         self.dl_worker.audit_ready.connect(self._on_dl_and_audit_done)
         self.dl_worker.failed.connect(self._on_dl_failed)
