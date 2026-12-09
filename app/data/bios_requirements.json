@@ -1,0 +1,277 @@
+{
+  "schema_version": 1,
+  "verified_date": "2026-12-09",
+  "sources": [
+    "EmuDeck BIOS Cheat Sheet & BIOS Checker (https://emudeck.github.io/cheat-sheet/)",
+    "Libretro Core Documentation — BIOS & MD5 tables (https://docs.libretro.com/)"
+  ],
+  "notes": "All MD5 checksums below are verified directly against official Libretro core documentation and EmuDeck BIOS tables. GameVault Scout never downloads BIOS files; it only checks and installs local files the user already owns.",
+  "systems": [
+    {
+      "system_id": "ps1",
+      "system_name": "Sony PlayStation (PS1)",
+      "files": [
+        {
+          "filename": "scph5501.bin",
+          "md5": ["490f666e1afb15b7362b406ed1cea246"],
+          "required": true,
+          "emulator": "Beetle PSX / Beetle PSX HW / SwanStation / DuckStation",
+          "description": "PlayStation 1 North America BIOS (v3.0 11/18/96 A)"
+        },
+        {
+          "filename": "scph5500.bin",
+          "md5": ["8dd7d5296a650fac7319bce665a6a53c"],
+          "required": true,
+          "emulator": "Beetle PSX / Beetle PSX HW / SwanStation / DuckStation",
+          "description": "PlayStation 1 Japan BIOS (v3.0 09/09/96 J)"
+        },
+        {
+          "filename": "scph5502.bin",
+          "md5": ["32736f17079d0b2b7024407c39bd3050"],
+          "required": true,
+          "emulator": "Beetle PSX / Beetle PSX HW / SwanStation / DuckStation",
+          "description": "PlayStation 1 Europe BIOS (v3.0 01/06/97 E)"
+        }
+      ]
+    },
+    {
+      "system_id": "ps2",
+      "system_name": "Sony PlayStation 2 (PS2)",
+      "files": [
+        {
+          "filename": "SCPH-39001_BIOS_V7_USA_160.BIN",
+          "aliases": ["ps2-0160a-20020207.bin", "scph39001.bin"],
+          "md5": ["d5ce2c7d119f563ce04bc04dbc3a323e"],
+          "required": true,
+          "emulator": "PCSX2 / LRPS2",
+          "description": "PlayStation 2 North America BIOS (SCPH-39001 v1.60)"
+        },
+        {
+          "filename": "SCPH-70012_BIOS_V12_USA_200.BIN",
+          "aliases": ["ps2-0200a-20040614.bin", "scph70012.bin"],
+          "md5": ["d333558cc14561c1fdc334c75d5f37b7"],
+          "required": false,
+          "emulator": "PCSX2 / LRPS2",
+          "description": "PlayStation 2 North America Slim BIOS (SCPH-70012 v2.00)"
+        }
+      ]
+    },
+    {
+      "system_id": "saturn",
+      "system_name": "Sega Saturn",
+      "files": [
+        {
+          "filename": "sega_101.bin",
+          "md5": ["85ec9ca47d8f6807718151cbcca8b964"],
+          "required": true,
+          "emulator": "Beetle Saturn / Kronos",
+          "description": "Sega Saturn Japan BIOS (v1.01)"
+        },
+        {
+          "filename": "mpr-17933.bin",
+          "md5": ["3240872c70984b6cbfda1586cab68dbe"],
+          "required": true,
+          "emulator": "Beetle Saturn / Kronos",
+          "description": "Sega Saturn North America / Europe BIOS"
+        }
+      ]
+    },
+    {
+      "system_id": "segacd",
+      "system_name": "Sega CD / Mega-CD",
+      "files": [
+        {
+          "filename": "bios_CD_U.bin",
+          "md5": [
+            "854b9150240a198070150e4566ae1290",
+            "2efd74e3232ff260e371b99f84024f7f"
+          ],
+          "required": true,
+          "emulator": "Genesis Plus GX / PicoDrive",
+          "description": "Sega CD North America BIOS (Genesis Plus GX / PicoDrive verified dumps)"
+        },
+        {
+          "filename": "bios_CD_E.bin",
+          "md5": ["e66fa1dc5820d254611fdcdba0662372"],
+          "required": true,
+          "emulator": "Genesis Plus GX / PicoDrive",
+          "description": "Mega-CD Europe BIOS"
+        },
+        {
+          "filename": "bios_CD_J.bin",
+          "md5": ["278a9397d192149e84e820ac621a8edd"],
+          "required": true,
+          "emulator": "Genesis Plus GX / PicoDrive",
+          "description": "Mega-CD Japan BIOS"
+        }
+      ]
+    },
+    {
+      "system_id": "dreamcast",
+      "system_name": "Sega Dreamcast",
+      "files": [
+        {
+          "filename": "dc/dc_boot.bin",
+          "md5": ["e10c53c2f8b90bab96ead2d368858623"],
+          "required": false,
+          "emulator": "Flycast",
+          "description": "Dreamcast Boot BIOS (placed in dc/ subfolder)"
+        },
+        {
+          "filename": "dc/dc_flash.bin",
+          "md5": ["0a93f7940c455905bea6e392dfde92a4"],
+          "required": false,
+          "emulator": "Flycast",
+          "description": "Dreamcast Flash ROM (placed in dc/ subfolder)"
+        }
+      ]
+    },
+    {
+      "system_id": "genesis",
+      "system_name": "Sega Mega Drive / Genesis",
+      "files": [
+        {
+          "filename": "bios_MD.bin",
+          "md5": ["45e298905a08f9cfb38fd504cd6dbc84"],
+          "required": false,
+          "emulator": "Genesis Plus GX",
+          "description": "Mega Drive / Genesis optional TMSS boot ROM"
+        }
+      ]
+    },
+    {
+      "system_id": "nds",
+      "system_name": "Nintendo DS",
+      "files": [
+        {
+          "filename": "bios7.bin",
+          "md5": ["df692a80a5b1bc90728bc3dfc76cd948"],
+          "required": true,
+          "emulator": "melonDS / DeSmuME",
+          "description": "Nintendo DS ARM7 BIOS"
+        },
+        {
+          "filename": "bios9.bin",
+          "md5": ["a392174eb3e572fed6447e956bde4b25"],
+          "required": true,
+          "emulator": "melonDS / DeSmuME",
+          "description": "Nintendo DS ARM9 BIOS"
+        },
+        {
+          "filename": "firmware.bin",
+          "md5": [],
+          "md5_varies": true,
+          "required": true,
+          "emulator": "melonDS / DeSmuME",
+          "description": "Nintendo DS Firmware (MD5 varies per console dump per Libretro docs)"
+        }
+      ]
+    },
+    {
+      "system_id": "gba",
+      "system_name": "Nintendo Game Boy Advance",
+      "files": [
+        {
+          "filename": "gba_bios.bin",
+          "md5": ["a860e8c0b6d573d191e4ec7db1b1e4f6"],
+          "required": false,
+          "emulator": "mGBA / Beetle GBA",
+          "description": "Game Boy Advance official boot BIOS"
+        }
+      ]
+    },
+    {
+      "system_id": "gb",
+      "system_name": "Nintendo Game Boy / Color / SGB",
+      "files": [
+        {
+          "filename": "gb_bios.bin",
+          "md5": ["32fbbd84168d3482956eb3c5051637f5"],
+          "required": false,
+          "emulator": "Gambatte / mGBA / VBA-M",
+          "description": "Game Boy boot ROM"
+        },
+        {
+          "filename": "gbc_bios.bin",
+          "md5": ["dbfce9db9deaa2567f6a84fde55f9680"],
+          "required": false,
+          "emulator": "Gambatte / mGBA / VBA-M",
+          "description": "Game Boy Color boot ROM"
+        },
+        {
+          "filename": "sgb_bios.bin",
+          "md5": ["d574d4f9c12f305074798f54c091a8b4"],
+          "required": false,
+          "emulator": "mGBA / SameBoy",
+          "description": "Super Game Boy boot ROM"
+        }
+      ]
+    },
+    {
+      "system_id": "fds",
+      "system_name": "Famicom Disk System (FDS)",
+      "files": [
+        {
+          "filename": "disksys.rom",
+          "md5": ["ca30b50f880eb660a320674ed365ef7a"],
+          "required": true,
+          "emulator": "Mesen / FCEUmm / Nestopia",
+          "description": "Famicom Disk System BIOS ROM"
+        }
+      ]
+    },
+    {
+      "system_id": "pcecd",
+      "system_name": "NEC PC Engine CD / TurboGrafx-CD",
+      "files": [
+        {
+          "filename": "syscard3.pce",
+          "md5": ["38179df8f4ac870017db21ebcbf53114"],
+          "required": true,
+          "emulator": "Beetle PCE FAST / Beetle SuperGrafx / Geargrafx",
+          "description": "Super CD-ROM2 System v3.xx BIOS"
+        }
+      ]
+    },
+    {
+      "system_id": "3do",
+      "system_name": "3DO Interactive Multiplayer",
+      "files": [
+        {
+          "filename": "panafz10.bin",
+          "md5": ["51f2f43ae2f3508a14d9f56597e2d3ce"],
+          "required": true,
+          "emulator": "Opera",
+          "description": "Panasonic FZ-10 System BIOS"
+        },
+        {
+          "filename": "panafz1.bin",
+          "md5": ["f47264dd47fe30f73ab3c010015c155b"],
+          "required": false,
+          "emulator": "Opera",
+          "description": "Panasonic FZ-1 System BIOS"
+        },
+        {
+          "filename": "goldstar.bin",
+          "md5": ["8639fd5e549bd6238cfee79e3e749114"],
+          "required": false,
+          "emulator": "Opera",
+          "description": "GoldStar GDO-101M System BIOS"
+        }
+      ]
+    },
+    {
+      "system_id": "lynx",
+      "system_name": "Atari Lynx",
+      "files": [
+        {
+          "filename": "lynxboot.img",
+          "md5": ["fcd403db69f54290b51035d82f835e7b"],
+          "required": true,
+          "emulator": "Beetle Lynx / Handy / Gearlynx",
+          "description": "Atari Lynx 512-byte Boot ROM"
+        }
+      ]
+    }
+  ]
+}

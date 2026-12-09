@@ -21,7 +21,7 @@ __pycache__/
 *$py.class
 .venv/
 venv/
-data/
+/data/
 portable.flag
 assets/_tmp_render/
 
