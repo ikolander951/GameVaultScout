@@ -11,12 +11,17 @@ SetCompressorDictSize 64
 !ifndef CERT_CER
   !define CERT_CER "../signing/GameVaultScout-CodeSign.cer"
 !endif
+!ifndef APP_VERSION
+  !define APP_VERSION "2.2.0"
+!endif
+!ifndef APP_VERSION_QUAD
+  !define APP_VERSION_QUAD "${APP_VERSION}.0"
+!endif
 !ifndef OUT_FILE
-  !define OUT_FILE "../dist/GameVaultScout-2.1.0-Setup.exe"
+  !define OUT_FILE "../dist/GameVaultScout-${APP_VERSION}-Setup.exe"
 !endif
 
 !define APP_NAME "GameVault Scout"
-!define APP_VERSION "2.1.0"
 !define APP_EXE "GameVaultScout.exe"
 !define UNINST_REG "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameVaultScout"
 
@@ -31,7 +36,7 @@ RequestExecutionLevel admin
 ShowInstDetails show
 ShowUninstDetails show
 
-VIProductVersion "2.1.0.0"
+VIProductVersion "${APP_VERSION_QUAD}"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "FileDescription" "${APP_NAME} Windows Installer"
 VIAddVersionKey "CompanyName" "GameVault Scout"

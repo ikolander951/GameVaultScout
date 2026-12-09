@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -23,15 +24,38 @@ WHEELS_DIR = CACHE_DIR / "wheels"
 DIST_DIR = ROOT / "dist"
 STAGE_DIR = DIST_DIR / "GameVaultScout-win64"
 
-APP_VERSION = "2.1.0"
+def _load_app_version() -> str:
+    app_paths_file = APP_SRC_DIR / "app_paths.py"
+    text = app_paths_file.read_text(encoding="utf-8")
+    match = re.search(r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']', text, flags=re.MULTILINE)
+    if not match:
+        raise RuntimeError(f"Could not find APP_VERSION in {app_paths_file}")
+    return match.group(1).strip()
+
+
+def _version_to_quad(version: str) -> str:
+    parts = [int(p) for p in re.findall(r"\d+", version)]
+    while len(parts) < 4:
+        parts.append(0)
+    return ".".join(str(p) for p in parts[:4])
+
+
+APP_VERSION = _load_app_version()
+APP_VERSION_QUAD = _version_to_quad(APP_VERSION)
 PYTHON_EMBED_VERSION = "3.12.10"
 PYTHON_EMBED_URL = f"https://www.python.org/ftp/python/{PYTHON_EMBED_VERSION}/python-{PYTHON_EMBED_VERSION}-embed-amd64.zip"
 PYTHON_EMBED_ZIP = CACHE_DIR / f"python-{PYTHON_EMBED_VERSION}-embed-amd64.zip"
 
 SETUP_EXE_NAME = f"GameVaultScout-{APP_VERSION}-Setup.exe"
 PORTABLE_ZIP_NAME = f"GameVaultScout-{APP_VERSION}-Portable-win64.zip"
-LOCAL_TRUST_ZIP_NAME = f"GameVaultScout-{APP_VERSION}-LocalTrust.zip"
-INSTALLER_BUNDLE_ZIP_NAME = f"GameVaultScout-{APP_VERSION}-Windows-Installer.zip"
+
+
+def get_release_artifact_names() -> tuple[str, str]:
+    return (SETUP_EXE_NAME, PORTABLE_ZIP_NAME)
+
+
+def get_release_artifact_paths() -> tuple[Path, Path]:
+    return (DIST_DIR / SETUP_EXE_NAME, DIST_DIR / PORTABLE_ZIP_NAME)
 
 # Windows OS system DLLs that are guaranteed to exist on Windows 10/11 (not bundled)
 OS_DLL_ALLOWLIST = {
@@ -371,7 +395,7 @@ def _repack_python_stdlib_zip(runtime_dir: Path) -> None:
 
 
 def step_prune_and_audit() -> None:
-    print("\n=== [5/8] Pruning unused PySide6/Python artifacts & auditing PE DLL closure ===")
+    print("\n=== [5/7] Pruning unused PySide6/Python artifacts & auditing PE DLL closure ===")
     runtime_dir = STAGE_DIR / "runtime"
     site_packages = runtime_dir / "Lib" / "site-packages"
     pyside_dir = site_packages / "PySide6"
@@ -536,13 +560,13 @@ def _local_trust_payload() -> list[tuple[Path, str]]:
 
 
 def step_ensure_signing_cert_and_sign_app() -> None:
-    print("\n=== [5b/8] Generating local code-signing cert & signing GameVaultScout.exe ===")
+    print("\n=== [5b/7] Generating local code-signing cert & signing GameVaultScout.exe ===")
     run_step([sys.executable, str(SIGNING_DIR / "generate_cert.py")])
     run_step([sys.executable, str(SIGNING_DIR / "sign_binary.py"), str(STAGE_DIR / "GameVaultScout.exe")])
 
 
 def step_package_portable_zip() -> Path:
-    print("\n=== [6/8] Building Portable Windows ZIP ===")
+    print("\n=== [6/7] Building Portable Windows ZIP ===")
     zip_out = DIST_DIR / PORTABLE_ZIP_NAME
     if zip_out.exists():
         zip_out.unlink()
@@ -574,7 +598,7 @@ def _get_cert_sha1_thumbprint() -> str:
 
 
 def step_build_nsis_installer() -> Path:
-    print("\n=== [7/8] Building & Signing NSIS 64-bit Windows Setup Installer ===")
+    print("\n=== [7/7] Building & Signing NSIS 64-bit Windows Setup Installer ===")
     setup_out = DIST_DIR / SETUP_EXE_NAME
     if setup_out.exists():
         setup_out.unlink()
@@ -589,6 +613,8 @@ def step_build_nsis_installer() -> Path:
     run_step(
         [
             "makensis",
+            f"-DAPP_VERSION={APP_VERSION}",
+            f"-DAPP_VERSION_QUAD={APP_VERSION_QUAD}",
             f"-DSTAGE_DIR={STAGE_DIR}",
             f"-DASSETS_DIR={ASSETS_DIR}",
             f"-DCERT_CER={cer_path}",
@@ -609,18 +635,12 @@ def step_build_nsis_installer() -> Path:
     return setup_out
 
 
-def step_package_local_trust_zip() -> Path:
-    print("\n=== [8/8] Building LocalTrust Certificate Package ZIP ===")
-    zip_out = DIST_DIR / LOCAL_TRUST_ZIP_NAME
-    if zip_out.exists():
-        zip_out.unlink()
-
-    with zipfile.ZipFile(zip_out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for src_path, rel_name in _local_trust_payload():
-            zf.write(src_path, Path("GameVaultScout-LocalTrust") / rel_name)
-
-    print(f"Created {zip_out}")
-    return zip_out
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _assert_no_private_keys_leaked(zips: list[Path]) -> None:
@@ -644,18 +664,21 @@ def main() -> None:
     step_ensure_signing_cert_and_sign_app()
     zip_out = step_package_portable_zip()
     setup_out = step_build_nsis_installer()
-    trust_zip_out = step_package_local_trust_zip()
-    _assert_no_private_keys_leaked([zip_out, trust_zip_out])
+    _assert_no_private_keys_leaked([zip_out])
 
-    # Copy deliverables to /home/antigravity/ for immediate access
-    workspace_parent = ROOT.parent
-    for artifact in (setup_out, zip_out):
-        dest = workspace_parent / artifact.name
-        shutil.copy2(artifact, dest)
-        print(f"Published {dest}")
+    expected_setup, expected_portable = get_release_artifact_paths()
+    if setup_out.resolve() != expected_setup.resolve() or not setup_out.is_file():
+        raise RuntimeError(f"Expected installer artifact missing: {expected_setup}")
+    if zip_out.resolve() != expected_portable.resolve() or not zip_out.is_file():
+        raise RuntimeError(f"Expected portable artifact missing: {expected_portable}")
 
     stage_mb = sum(p.stat().st_size for p in STAGE_DIR.rglob("*") if p.is_file()) / (1024 * 1024)
-    print(f"\nBuild complete! Uncompressed app size: {stage_mb:.1f} MB")
+    print(f"\nBuild complete for v{APP_VERSION}! Uncompressed app size: {stage_mb:.1f} MB")
+    print("Release deliverables:")
+    for artifact in (setup_out, zip_out):
+        size_mb = artifact.stat().st_size / (1024 * 1024)
+        digest = _sha256_file(artifact)
+        print(f"  - {artifact} ({size_mb:.2f} MiB)  sha256:{digest}")
 
 
 if __name__ == "__main__":
