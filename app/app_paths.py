@@ -7,6 +7,9 @@ from pathlib import Path
 APP_NAME = "GameVault Scout"
 APP_VERSION = "2.1.0"
 APP_USER_MODEL_ID = "GameVault.Scout.2"
+GITHUB_REPO = "ikolander951/GameVaultScout"
+GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 
 
 def get_app_root() -> Path:
@@ -90,3 +93,14 @@ def get_log_dir() -> Path:
         log_dir = get_data_dir() / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     return log_dir
+
+
+def get_updates_dir() -> Path:
+    if is_portable_mode():
+        upd_dir = get_data_dir() / "updates"
+    elif os.name == "nt":
+        upd_dir = _windows_local_dir() / "updates"
+    else:
+        upd_dir = get_data_dir() / "updates"
+    upd_dir.mkdir(parents=True, exist_ok=True)
+    return upd_dir

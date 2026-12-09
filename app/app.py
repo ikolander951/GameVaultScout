@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 import PySide6
-from PySide6.QtCore import QPoint, QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QPoint, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -43,6 +43,8 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -57,6 +59,7 @@ from app_paths import (
     APP_NAME,
     APP_USER_MODEL_ID,
     APP_VERSION,
+    GITHUB_RELEASES_URL,
     get_app_root,
     get_assets_dir,
     get_config_path,
@@ -68,6 +71,12 @@ from scraper import ScrapedItem, UniversalGameScraper
 from security_audit import AuditFinding, AuditReport, GameSecurityAuditor
 from system_profiles import SYSTEM_PROFILES, detect_system_from_text
 from ui_icons import get_icon, get_pixmap
+from updater import (
+    UpdateCheckWorker,
+    UpdateDownloadWorker,
+    UpdateInfo,
+    launch_downloaded_update,
+)
 from ui_theme import (
     DARK_PALETTE,
     ThemePalette,
@@ -176,6 +185,195 @@ class ScrapeWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class UpdateDialog(QDialog):
+    def __init__(self, info: UpdateInfo, parent: QWidget, app_icon: QIcon) -> None:
+        super().__init__(parent)
+        self.info = info
+        self.asset = info.preferred_asset()
+        self.dl_worker: Optional[UpdateDownloadWorker] = None
+        self.installer_launched = False
+        self.skip_requested = False
+
+        self.setWindowTitle(f"Update Available — {APP_NAME} v{info.latest_version}")
+        self.setMinimumWidth(520)
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
+
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        icon_lbl = QLabel()
+        icon_path = get_assets_dir() / "icon_64.png"
+        if icon_path.exists():
+            icon_lbl.setPixmap(QPixmap(str(icon_path)).scaled(44, 44, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        elif not app_icon.isNull():
+            icon_lbl.setPixmap(app_icon.pixmap(44, 44))
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        title_lbl = QLabel(f"{APP_NAME} v{info.latest_version} is available")
+        tfont = QFont()
+        tfont.setPointSize(13)
+        tfont.setWeight(QFont.Bold)
+        title_lbl.setFont(tfont)
+        sub_lbl = QLabel(f"Installed: v{info.current_version}  →  Latest: v{info.latest_version}")
+        sub_lbl.setObjectName("mutedLabel")
+        title_col.addWidget(title_lbl)
+        title_col.addWidget(sub_lbl)
+        header.addWidget(icon_lbl)
+        header.addLayout(title_col, 1)
+        root.addLayout(header)
+
+        notes_lbl = QLabel("Release Notes")
+        notes_lbl.setObjectName("sectionTitle")
+        root.addWidget(notes_lbl)
+
+        self.notes_view = QPlainTextEdit()
+        self.notes_view.setReadOnly(True)
+        self.notes_view.setMinimumHeight(160)
+        self.notes_view.setPlainText(info.notes or f"See full release details at:\n{info.html_url}")
+        root.addWidget(self.notes_view, 1)
+
+        if self.asset is not None:
+            size_mb = f"{self.asset.size / (1024 * 1024):.1f} MB" if self.asset.size > 0 else "Size unknown"
+            verify_txt = "SHA-256 verified" if self.asset.sha256 else "HTTPS GitHub Release"
+            asset_txt = f"Package: {self.asset.name}  ·  {size_mb}  ·  {verify_txt}"
+        else:
+            asset_txt = "No Windows binary asset attached — open the GitHub Release page to download manually."
+        self.asset_lbl = QLabel(asset_txt)
+        self.asset_lbl.setObjectName("mutedLabel")
+        self.asset_lbl.setWordWrap(True)
+        root.addWidget(self.asset_lbl)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(False)
+        root.addWidget(self.progress_bar)
+
+        self.status_lbl = QLabel("")
+        self.status_lbl.setObjectName("mutedLabel")
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setVisible(False)
+        root.addWidget(self.status_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+
+        self.skip_btn = QPushButton("Skip This Version")
+        self.skip_btn.setCursor(Qt.PointingHandCursor)
+        self.skip_btn.clicked.connect(self._on_skip_clicked)
+
+        self.open_page_btn = QPushButton("Release Page")
+        self.open_page_btn.setCursor(Qt.PointingHandCursor)
+        self.open_page_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self.info.html_url)))
+
+        self.later_btn = QPushButton("Later")
+        self.later_btn.setCursor(Qt.PointingHandCursor)
+        self.later_btn.clicked.connect(self._on_cancel_or_later)
+
+        if self.asset is not None and self.asset.name.lower().endswith(".zip"):
+            install_label = "Download Portable ZIP"
+        else:
+            install_label = "Download && Install"
+
+        self.install_btn = QPushButton(install_label)
+        self.install_btn.setObjectName("successBtn")
+        self.install_btn.setCursor(Qt.PointingHandCursor)
+        self.install_btn.setEnabled(self.asset is not None)
+        self.install_btn.clicked.connect(self._start_download)
+
+        btn_row.addWidget(self.skip_btn)
+        btn_row.addWidget(self.open_page_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.later_btn)
+        btn_row.addWidget(self.install_btn)
+        root.addLayout(btn_row)
+
+    def _on_skip_clicked(self) -> None:
+        self.skip_requested = True
+        self.reject()
+
+    def _on_cancel_or_later(self) -> None:
+        if self.dl_worker and self.dl_worker.isRunning():
+            self.dl_worker.cancel()
+            self.status_lbl.setText("Cancelling download...")
+            self.later_btn.setEnabled(False)
+            return
+        self.reject()
+
+    def _start_download(self) -> None:
+        if self.asset is None or (self.dl_worker and self.dl_worker.isRunning()):
+            return
+        self.install_btn.setEnabled(False)
+        self.skip_btn.setEnabled(False)
+        self.later_btn.setText("Cancel")
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setRange(0, 100 if self.asset.size > 0 else 0)
+        self.progress_bar.setValue(0)
+        self.status_lbl.setVisible(True)
+        self.status_lbl.setText(f"Connecting to GitHub Releases for {self.asset.name}...")
+
+        self.dl_worker = UpdateDownloadWorker(self.asset)
+        self.dl_worker.progress.connect(self._on_progress)
+        self.dl_worker.finished_download.connect(self._on_download_finished)
+        self.dl_worker.failed.connect(self._on_download_failed)
+        self.dl_worker.start()
+
+    def _on_progress(self, downloaded: int, total: int, status: str) -> None:
+        if total > 0:
+            pct = max(0, min(100, int((downloaded / total) * 100)))
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(pct)
+            self.status_lbl.setText(
+                f"{status}  {pct}% ({downloaded / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB)"
+            )
+        else:
+            self.progress_bar.setRange(0, 0)
+            self.status_lbl.setText(f"{status}  ({downloaded / (1024 * 1024):.1f} MB)")
+
+    def _on_download_finished(self, file_path: str, sha256: str) -> None:
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.status_lbl.setText(f"Verified SHA-256 ({sha256[:16]}...). Launching update...")
+        try:
+            outcome = launch_downloaded_update(Path(file_path))
+        except Exception as exc:
+            self._on_download_failed(f"Downloaded to {file_path}, but failed to launch: {exc}")
+            return
+
+        if outcome == "installer_launched":
+            self.installer_launched = True
+            self.accept()
+        else:
+            QMessageBox.information(
+                self,
+                "Portable Update Downloaded",
+                f"Verified update archive saved to:\n{file_path}\n\n"
+                "Explorer has been opened to the archive so you can extract it cleanly.",
+            )
+            self.accept()
+
+    def _on_download_failed(self, err: str) -> None:
+        self.progress_bar.setRange(0, 100)
+        self.status_lbl.setText(err)
+        self.install_btn.setEnabled(self.asset is not None)
+        self.skip_btn.setEnabled(True)
+        self.later_btn.setEnabled(True)
+        self.later_btn.setText("Later")
+        if "cancelled" not in err.lower():
+            QMessageBox.warning(self, "Update Download Failed", err)
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self.dl_worker and self.dl_worker.isRunning():
+            self.dl_worker.cancel()
+            self.dl_worker.wait(3000)
+        super().closeEvent(event)
+
+
 class GameVaultScoutWindow(QMainWindow):
     def __init__(self, initial_audit_path: Optional[str] = None, persist_state: bool = True) -> None:
         super().__init__()
@@ -203,6 +401,8 @@ class GameVaultScoutWindow(QMainWindow):
         self.scrape_worker: Optional[ScrapeWorker] = None
         self.dl_worker: Optional[DownloadAndAuditWorker] = None
         self.audit_worker: Optional[StandaloneAuditWorker] = None
+        self.update_check_worker: Optional[UpdateCheckWorker] = None
+        self._latest_update_info: Optional[UpdateInfo] = None
         self.tray_icon: Optional[QSystemTrayIcon] = None
 
         self._quarantine_entries: list[VaultEntry] = []
@@ -248,6 +448,9 @@ class GameVaultScoutWindow(QMainWindow):
 
         if initial_audit_path:
             self._load_audit_target(initial_audit_path)
+
+        if self._persist_state and bool(self.config.get("auto_check_updates", True)):
+            QTimer.singleShot(2500, lambda: self._check_for_updates(manual=False))
 
     # ------------------------------------------------------------------
     # Qt Lifecycle Events
@@ -307,7 +510,7 @@ class GameVaultScoutWindow(QMainWindow):
                 return
             self.dl_worker.cancel()
 
-        for worker in (self.dl_worker, self.scrape_worker, self.audit_worker):
+        for worker in (self.dl_worker, self.scrape_worker, self.audit_worker, self.update_check_worker):
             if worker and worker.isRunning():
                 worker.wait(3000)
 
@@ -398,6 +601,8 @@ class GameVaultScoutWindow(QMainWindow):
         self.quar_open_btn.setIcon(get_icon("external_link", p.text_primary, 14))
         self.vt_eye_btn.setIcon(get_icon("eye_off" if self._vt_revealed else "eye", p.text_secondary, 16))
         self.save_settings_btn.setIcon(get_icon("check", "#ffffff", 15))
+        self.check_updates_btn.setIcon(get_icon("refresh", "#ffffff", 14))
+        self.open_releases_btn.setIcon(get_icon("external_link", p.text_primary, 14))
         self.refresh_tools_btn.setIcon(get_icon("refresh", p.text_primary, 14))
         self.open_logs_btn.setIcon(get_icon("folder", p.text_primary, 14))
 
@@ -519,6 +724,11 @@ class GameVaultScoutWindow(QMainWindow):
 
         # Help
         help_menu = menu_bar.addMenu("&Help")
+        act_check_updates = QAction("Check for &Updates...", self)
+        act_check_updates.triggered.connect(lambda: self._check_for_updates(manual=True))
+        help_menu.addAction(act_check_updates)
+        help_menu.addSeparator()
+
         act_shortcuts = QAction("Keyboard Shortcuts", self)
         act_shortcuts.triggered.connect(self._show_shortcuts_dialog)
         help_menu.addAction(act_shortcuts)
@@ -614,6 +824,8 @@ class GameVaultScoutWindow(QMainWindow):
             "run_defender": True,
             "auto_extract": True,
             "desktop_notifications": True,
+            "auto_check_updates": True,
+            "skipped_update_version": "",
             "theme_mode": "system",
             "window_width": 1240,
             "window_height": 800,
@@ -650,6 +862,7 @@ class GameVaultScoutWindow(QMainWindow):
         self.config["run_defender"] = self.defender_chk.isChecked()
         self.config["auto_extract"] = self.extract_chk.isChecked()
         self.config["desktop_notifications"] = self.notify_chk.isChecked()
+        self.config["auto_check_updates"] = self.auto_update_chk.isChecked()
         self.config["theme_mode"] = self._theme_mode
         self._write_config_file()
         self._refresh_vault_view(silent=True)
@@ -1368,7 +1581,43 @@ class GameVaultScoutWindow(QMainWindow):
         sl.addLayout(save_row)
         sw_layout.addWidget(sec_sec)
 
-        # Section 4: Runtime & Tools Diagnostics
+        # Section 4: Automatic Updates
+        upd_sec = QFrame()
+        upd_sec.setObjectName("settingSection")
+        upd_sec.setMaximumWidth(860)
+        ul = QVBoxLayout(upd_sec)
+        ul.setContentsMargins(16, 12, 16, 12)
+        ul.setSpacing(7)
+        u_title = QLabel("Automatic Updates")
+        u_title.setObjectName("sectionTitle")
+        ul.addWidget(u_title)
+
+        self.auto_update_chk = QCheckBox("Automatically check GitHub Releases for updates on startup")
+        self.auto_update_chk.setChecked(bool(self.config.get("auto_check_updates", True)))
+        self.auto_update_chk.toggled.connect(self._on_auto_update_toggled)
+        ul.addWidget(self.auto_update_chk)
+
+        self.update_status_lbl = QLabel(f"Installed version: v{APP_VERSION} · Not checked yet this session")
+        self.update_status_lbl.setObjectName("mutedLabel")
+        self.update_status_lbl.setWordWrap(True)
+        ul.addWidget(self.update_status_lbl)
+
+        u_btns = QHBoxLayout()
+        u_btns.setSpacing(8)
+        self.check_updates_btn = QPushButton("Check for Updates Now")
+        self.check_updates_btn.setObjectName("primaryBtn")
+        self.check_updates_btn.setCursor(Qt.PointingHandCursor)
+        self.check_updates_btn.clicked.connect(lambda: self._check_for_updates(manual=True))
+        self.open_releases_btn = QPushButton("View Releases on GitHub")
+        self.open_releases_btn.setCursor(Qt.PointingHandCursor)
+        self.open_releases_btn.clicked.connect(self._open_releases_page)
+        u_btns.addWidget(self.check_updates_btn)
+        u_btns.addWidget(self.open_releases_btn)
+        u_btns.addStretch(1)
+        ul.addLayout(u_btns)
+        sw_layout.addWidget(upd_sec)
+
+        # Section 5: Runtime & Tools Diagnostics
         diag_sec = QFrame()
         diag_sec.setObjectName("settingSection")
         diag_sec.setMaximumWidth(860)
@@ -1608,12 +1857,88 @@ class GameVaultScoutWindow(QMainWindow):
         info_layout.addWidget(details)
         root_layout.addWidget(info_card)
 
+        about_btns = QHBoxLayout()
+        about_btns.setSpacing(8)
+        about_upd_btn = QPushButton("Check for Updates")
+        about_upd_btn.setCursor(Qt.PointingHandCursor)
+        about_upd_btn.clicked.connect(lambda: (dlg.accept(), self._check_for_updates(manual=True)))
         close_btn = QPushButton("Close")
         close_btn.setObjectName("primaryBtn")
         close_btn.clicked.connect(dlg.accept)
-        root_layout.addWidget(close_btn, 0, Qt.AlignRight)
+        about_btns.addWidget(about_upd_btn)
+        about_btns.addStretch(1)
+        about_btns.addWidget(close_btn)
+        root_layout.addLayout(about_btns)
 
         dlg.exec()
+
+    # ------------------------------------------------------------------
+    # Auto-Update Handlers
+    # ------------------------------------------------------------------
+    def _on_auto_update_toggled(self, checked: bool) -> None:
+        self.config["auto_check_updates"] = bool(checked)
+        self._write_config_file()
+
+    def _open_releases_page(self) -> None:
+        QDesktopServices.openUrl(QUrl(GITHUB_RELEASES_URL))
+
+    def _check_for_updates(self, manual: bool = False) -> None:
+        if self.update_check_worker and self.update_check_worker.isRunning():
+            if manual:
+                self.toast.show_toast("Already checking for updates...", tone="info")
+            return
+
+        self.check_updates_btn.setEnabled(False)
+        self.update_status_lbl.setText(f"Installed version: v{APP_VERSION} · Checking GitHub Releases...")
+        if manual:
+            self.toast.show_toast("Checking GitHub Releases for updates...", tone="info")
+
+        self.update_check_worker = UpdateCheckWorker(manual=manual, current_version=APP_VERSION)
+        self.update_check_worker.update_checked.connect(self._on_update_checked)
+        self.update_check_worker.check_failed.connect(self._on_update_check_failed)
+        self.update_check_worker.start()
+
+    def _on_update_checked(self, info: UpdateInfo, manual: bool) -> None:
+        self.check_updates_btn.setEnabled(True)
+        self._latest_update_info = info
+        checked_at = datetime.now().strftime("%H:%M")
+
+        if info.has_update:
+            self.update_status_lbl.setText(
+                f"Update available: v{info.latest_version} (installed: v{info.current_version}) · Checked at {checked_at}"
+            )
+            skipped = str(self.config.get("skipped_update_version") or "").strip()
+            if not manual and skipped and skipped == info.latest_version:
+                return
+            self._notify_user(
+                f"{APP_NAME} Update Available",
+                f"Version v{info.latest_version} is ready to install.",
+            )
+            self._open_update_dialog(info)
+        else:
+            self.update_status_lbl.setText(
+                f"Up to date: v{info.current_version} (latest: v{info.latest_version}) · Checked at {checked_at}"
+            )
+            if manual:
+                self.toast.show_toast(f"{APP_NAME} v{info.current_version} is up to date", tone="success")
+
+    def _on_update_check_failed(self, err: str, manual: bool) -> None:
+        self.check_updates_btn.setEnabled(True)
+        self.update_status_lbl.setText(f"Installed version: v{APP_VERSION} · Update check failed")
+        if manual:
+            self.toast.show_toast("Could not check for updates", tone="warning")
+            QMessageBox.warning(self, "Update Check Failed", err)
+
+    def _open_update_dialog(self, info: UpdateInfo) -> None:
+        dlg = UpdateDialog(info, self, self._app_icon)
+        dlg.exec()
+        if dlg.skip_requested:
+            self.config["skipped_update_version"] = info.latest_version
+            self._write_config_file()
+            self.toast.show_toast(f"Skipped update v{info.latest_version}", tone="info")
+        elif dlg.installer_launched:
+            self.toast.show_toast("Installer launched — closing app to complete update...", tone="success")
+            QTimer.singleShot(300, self.close)
 
     # ------------------------------------------------------------------
     # Scrape Handlers

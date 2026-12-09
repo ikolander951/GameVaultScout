@@ -399,7 +399,7 @@ QFrame#emptyIconBadge {{
 }}
 
 /* Inputs */
-QLineEdit, QComboBox {{
+QLineEdit, QComboBox, QPlainTextEdit {{
     background-color: {p.bg_input};
     border: 1px solid {p.border_subtle};
     border-radius: 8px;
@@ -409,11 +409,11 @@ QLineEdit, QComboBox {{
     selection-color: #ffffff;
 }}
 
-QLineEdit:hover, QComboBox:hover {{
+QLineEdit:hover, QComboBox:hover, QPlainTextEdit:hover {{
     border-color: {p.border_strong};
 }}
 
-QLineEdit:focus, QComboBox:focus {{
+QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus {{
     border: 1px solid {p.accent};
 }}
 
