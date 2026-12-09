@@ -147,11 +147,13 @@ class BiosScanAndExportTests(unittest.TestCase):
             self.assertEqual(by_file["scph5501.bin"].status, bc.STATUS_OK)
             self.assertEqual(by_file["sega_101.bin"].status, bc.STATUS_WRONG_HASH)
             self.assertEqual(by_file["dc/dc_boot.bin"].status, bc.STATUS_MISSING)
-            self.assertEqual(by_file["firmware.bin"].status, bc.STATUS_OK)
+            self.assertEqual(by_file["firmware.bin"].status, bc.STATUS_PRESENT_UNVERIFIABLE)
+            self.assertFalse(by_file["firmware.bin"].is_problem)
             self.assertEqual(by_file["random_extra.bin"].status, bc.STATUS_UNKNOWN_EXTRA)
 
             counts = report.summary_counts()
-            self.assertEqual(counts["ok"], 2)
+            self.assertEqual(counts["ok"], 1)
+            self.assertEqual(counts["present_unverifiable"], 1)
             self.assertEqual(counts["wrong_hash"], 1)
             self.assertEqual(counts["missing"], 1)
             self.assertEqual(counts["unknown_extra"], 1)
@@ -212,7 +214,8 @@ class BiosInstallAndZipTests(unittest.TestCase):
             by_file = {e.filename: e for e in res_override.updated_report.entries}
             self.assertEqual(by_file["scph5501.bin"].status, bc.STATUS_WRONG_HASH)
 
-            # 3. Valid file replaces it cleanly, detects Downloads source, and immediate re-scan shows OK
+            # 3. Valid file replaces wrong-hash file -> backs up old file first + logs bios_backup!
+            fixed_now = datetime(2026, 12, 9, 7, 15, 30, tzinfo=timezone.utc)
             good_src = downloads / "scph5501.bin"
             good_src.write_bytes(payloads["scph5501.bin"])
             res_good = bc.install_bios_from_source(
@@ -222,13 +225,74 @@ class BiosInstallAndZipTests(unittest.TestCase):
                 allow_mismatch_override=False,
                 manifest_dir=tools_dir,
                 downloads_dir=downloads,
+                now=fixed_now,
             )
             self.assertEqual(len(res_good.installed), 1)
+            self.assertEqual(len(res_good.backups), 1)
+            backup_path = res_good.backups[0][2]
+            self.assertEqual(backup_path.name, "scph5501.bin.bak-20261209-071530")
+            self.assertTrue(backup_path.is_file())
+            self.assertEqual(backup_path.read_bytes(), b"WRONG_BYTES")
             self.assertTrue(res_good.source_in_downloads)
+            self.assertTrue(res_good.source_fully_installed)
             assert res_good.updated_report is not None
             by_file = {e.filename: e for e in res_good.updated_report.entries}
             self.assertEqual(by_file["scph5501.bin"].status, bc.STATUS_OK)
             self.assertNotIn("scph5501.bin", [e.filename for e in res_good.updated_report.missing_entries()])
+
+            # Verify manifest logged bios_backup + bios_install
+            manifest_csv = tools_dir / "gamevault-sort-manifest-20261209.csv"
+            with open(manifest_csv, "r", encoding="utf-8", newline="") as f:
+                m_rows = list(csv.DictReader(f))
+            self.assertTrue(any(r["action"] == "bios_backup" and r["destination"] == str(backup_path) for r in m_rows))
+
+            # 4. Re-installing identical hash skips without creating another backup
+            res_dup = bc.install_bios_from_source(
+                good_src,
+                bios_dir,
+                catalog=cat,
+                manifest_dir=tools_dir,
+                downloads_dir=downloads,
+                now=fixed_now,
+            )
+            self.assertEqual(len(res_dup.installed), 0)
+            self.assertEqual(len(res_dup.backups), 0)
+            self.assertEqual(len(res_dup.skipped_existing), 1)
+
+            # 5. Mismatch override CANNOT clobber a verified-OK BIOS without separate allow_replace_verified_ok=True
+            bad_again = downloads / "scph5501.bin"
+            bad_again.write_bytes(b"CORRUPT_OVERRIDE_ATTEMPT")
+            res_refused_ok = bc.install_bios_from_source(
+                bad_again,
+                bios_dir,
+                catalog=cat,
+                allow_mismatch_override=True,
+                allow_replace_verified_ok=False,
+                manifest_dir=tools_dir,
+                downloads_dir=downloads,
+                now=fixed_now,
+            )
+            self.assertEqual(len(res_refused_ok.installed), 0)
+            self.assertEqual(len(res_refused_ok.refused_verified_overwrite), 1)
+            self.assertEqual((bios_dir / "scph5501.bin").read_bytes(), payloads["scph5501.bin"])
+
+            # 6. With BOTH explicit confirmations, backs up verified good BIOS first, logs it, then writes
+            res_forced = bc.install_bios_from_source(
+                bad_again,
+                bios_dir,
+                catalog=cat,
+                allow_mismatch_override=True,
+                allow_replace_verified_ok=True,
+                manifest_dir=tools_dir,
+                downloads_dir=downloads,
+                now=fixed_now,
+            )
+            self.assertEqual(len(res_forced.installed), 1)
+            self.assertEqual(len(res_forced.backups), 1)
+            backup2 = res_forced.backups[0][2]
+            self.assertEqual(backup2.name, "scph5501.bin.bak-20261209-071530-2")
+            self.assertEqual(backup2.read_bytes(), payloads["scph5501.bin"])
+            self.assertEqual((bios_dir / "scph5501.bin").read_bytes(), b"CORRUPT_OVERRIDE_ATTEMPT")
 
     def test_zip_install_extracts_verified_refuses_mismatch_blocks_zipslip_and_recycles_downloads(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -260,6 +324,8 @@ class BiosInstallAndZipTests(unittest.TestCase):
             self.assertEqual(len(res.refused_mismatches), 1)
             self.assertEqual(len(res.unrecognized), 1)
             self.assertTrue(res.source_in_downloads)
+            # Partial zip (has refused + unrecognized members) must NOT be flagged as fully installed
+            self.assertFalse(res.source_fully_installed)
             self.assertTrue((bios_dir / "scph5501.bin").is_file())
             self.assertTrue((bios_dir / "dc" / "dc_boot.bin").is_file())
             self.assertFalse((bios_dir / "sega_101.bin").exists())
@@ -298,6 +364,26 @@ class BiosInstallAndZipTests(unittest.TestCase):
                 zf.writestr("../escape.bin", b"pwned")
             with self.assertRaises(RuntimeError):
                 bc.inspect_bios_source(evil_zip, catalog=cat)
+
+    def test_oversized_bios_member_skipped_before_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cat, _ = _make_test_catalog(root)
+            bios_dir = root / "bios"
+            big_zip = root / "big.zip"
+            with zipfile.ZipFile(big_zip, "w") as zf:
+                zf.writestr("scph5501.bin", b"X" * 200)
+
+            res = bc.install_bios_from_source(
+                big_zip,
+                bios_dir,
+                catalog=cat,
+                manifest_dir=None,
+                max_file_bytes=64,
+            )
+            self.assertEqual(len(res.installed), 0)
+            self.assertEqual(len(res.skipped_oversized), 1)
+            self.assertFalse((bios_dir / "scph5501.bin").exists())
 
 
 if __name__ == "__main__":

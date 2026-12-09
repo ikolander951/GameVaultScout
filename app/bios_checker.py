@@ -15,6 +15,7 @@ from typing import Callable, Optional
 from app_paths import get_app_root
 from library_sorter import (
     DEFAULT_MANIFEST_DIR,
+    _verified_move_no_overwrite,
     append_manifest_row,
     get_manifest_path,
     send_to_recycle_bin,
@@ -22,8 +23,10 @@ from library_sorter import (
 )
 
 DEFAULT_BIOS_DIR = r"C:\Emulation\bios"
+MAX_BIOS_FILE_BYTES = 64 * 1024 * 1024  # 64 MB cap per candidate file / zip member
 
 STATUS_OK = "OK"
+STATUS_PRESENT_UNVERIFIABLE = "Present (not verifiable)"
 STATUS_WRONG_HASH = "Wrong hash"
 STATUS_MISSING = "Missing"
 STATUS_UNKNOWN_EXTRA = "Unknown extra"
@@ -79,7 +82,7 @@ class BiosScanEntry:
 
     @property
     def is_problem(self) -> bool:
-        return self.status != STATUS_OK
+        return self.status not in (STATUS_OK, STATUS_PRESENT_UNVERIFIABLE)
 
 
 @dataclass
@@ -128,6 +131,7 @@ class BiosScanReport:
     def summary_counts(self) -> dict[str, int]:
         return {
             "ok": sum(1 for e in self.entries if e.status == STATUS_OK),
+            "present_unverifiable": sum(1 for e in self.entries if e.status == STATUS_PRESENT_UNVERIFIABLE),
             "wrong_hash": sum(1 for e in self.entries if e.status == STATUS_WRONG_HASH),
             "missing": sum(1 for e in self.entries if e.status == STATUS_MISSING),
             "unknown_extra": sum(1 for e in self.entries if e.status == STATUS_UNKNOWN_EXTRA),
@@ -143,17 +147,22 @@ class BiosCandidate:
     requirement: Optional[BiosRequirement]
     actual_md5: str
     size_bytes: int
-    status: str  # "ok" | "mismatch" | "unrecognized"
+    status: str  # "ok" | "mismatch" | "unrecognized" | "oversized"
 
 
 @dataclass
 class BiosInstallResult:
     source_path: Path
     installed: list[tuple[BiosRequirement, Path, str]] = field(default_factory=list)
+    backups: list[tuple[BiosRequirement, Path, Path]] = field(default_factory=list)
+    skipped_existing: list[tuple[BiosRequirement, Path]] = field(default_factory=list)
     refused_mismatches: list[BiosCandidate] = field(default_factory=list)
+    refused_verified_overwrite: list[BiosCandidate] = field(default_factory=list)
+    skipped_oversized: list[BiosCandidate] = field(default_factory=list)
     unrecognized: list[BiosCandidate] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     source_in_downloads: bool = False
+    source_fully_installed: bool = False
     updated_report: Optional[BiosScanReport] = None
 
 
@@ -228,32 +237,41 @@ def scan_bios_directory(
     cat = catalog or load_bios_catalog()
     root = Path(bios_dir)
 
-    disk_files: dict[str, Path] = {}
+    disk_files_exact: dict[str, Path] = {}
+    disk_files_lower: dict[str, list[str]] = {}
     if root.is_dir():
         for fp in sorted(root.rglob("*")):
             if not fp.is_file():
                 continue
             if fp.name.lower() in _IGNORED_OS_FILES:
                 continue
-            rel = _norm_rel_posix(fp, root)
-            disk_files[rel] = fp
+            exact_rel = fp.relative_to(root).as_posix()
+            disk_files_exact[exact_rel] = fp
+            disk_files_lower.setdefault(exact_rel.lower(), []).append(exact_rel)
 
-    matched_rels: set[str] = set()
+    matched_exact_rels: set[str] = set()
     entries: list[BiosScanEntry] = []
 
     for req in cat.requirements:
-        candidate_rels = [req.filename.lower(), *(a.lower() for a in req.aliases)]
-        found_rel: Optional[str] = None
+        candidate_rels = [req.filename, *req.aliases]
+        found_exact: Optional[str] = None
         for cand in candidate_rels:
-            if cand in disk_files:
-                found_rel = cand
+            if cand in disk_files_exact:
+                found_exact = cand
+                break
+            low_matches = disk_files_lower.get(cand.lower())
+            if low_matches:
+                found_exact = low_matches[0]
                 break
 
-        if found_rel is not None:
-            matched_rels.add(found_rel)
-            fp = disk_files[found_rel]
+        if found_exact is not None:
+            matched_exact_rels.add(found_exact)
+            fp = disk_files_exact[found_exact]
             actual = md5_file(fp)
-            status = STATUS_OK if req.matches_md5(actual) else STATUS_WRONG_HASH
+            if req.md5_varies:
+                status = STATUS_PRESENT_UNVERIFIABLE
+            else:
+                status = STATUS_OK if req.matches_md5(actual) else STATUS_WRONG_HASH
             entries.append(
                 BiosScanEntry(
                     system_id=req.system_id,
@@ -284,18 +302,17 @@ def scan_bios_directory(
                 )
             )
 
-    # Anything left on disk is Unknown extra
-    for rel in sorted(disk_files.keys()):
-        if rel in matched_rels:
+    # Anything left on disk is Unknown extra (preserve exact case so two case-distinct files never collide)
+    for exact_rel in sorted(disk_files_exact.keys()):
+        if exact_rel in matched_exact_rels:
             continue
-        fp = disk_files[rel]
+        fp = disk_files_exact[exact_rel]
         actual = md5_file(fp)
-        display_rel = fp.relative_to(root).as_posix()
         entries.append(
             BiosScanEntry(
                 system_id="extra",
                 system_name="Unknown / Extra Files",
-                filename=display_rel,
+                filename=exact_rel,
                 status=STATUS_UNKNOWN_EXTRA,
                 required=None,
                 emulator="—",
@@ -403,6 +420,7 @@ def _is_safe_zip_member(member_name: str) -> bool:
 def inspect_bios_source(
     source_path: Path,
     catalog: Optional[BiosCatalog] = None,
+    max_file_bytes: int = MAX_BIOS_FILE_BYTES,
 ) -> list[BiosCandidate]:
     """Inspect a local file or .zip archive and verify MD5 hashes BEFORE copying anything."""
     cat = catalog or load_bios_catalog()
@@ -420,6 +438,18 @@ def inspect_bios_source(
                     raise RuntimeError(f"Blocked unsafe path inside BIOS zip: {info.filename}")
                 if Path(info.filename).name.lower() in _IGNORED_OS_FILES:
                     continue
+                if info.file_size > max_file_bytes:
+                    candidates.append(
+                        BiosCandidate(
+                            source_label=info.filename,
+                            archive_member=info.filename,
+                            requirement=None,
+                            actual_md5="",
+                            size_bytes=info.file_size,
+                            status="oversized",
+                        )
+                    )
+                    continue
                 data = zf.read(info)
                 digest = md5_bytes(data)
                 req, status = _match_requirement_for_candidate(info.filename, digest, cat)
@@ -434,18 +464,31 @@ def inspect_bios_source(
                     )
                 )
     else:
-        digest = md5_file(src)
-        req, status = _match_requirement_for_candidate(src.name, digest, cat)
-        candidates.append(
-            BiosCandidate(
-                source_label=src.name,
-                archive_member=None,
-                requirement=req,
-                actual_md5=digest,
-                size_bytes=src.stat().st_size,
-                status=status,
+        file_size = src.stat().st_size
+        if file_size > max_file_bytes:
+            candidates.append(
+                BiosCandidate(
+                    source_label=src.name,
+                    archive_member=None,
+                    requirement=None,
+                    actual_md5="",
+                    size_bytes=file_size,
+                    status="oversized",
+                )
             )
-        )
+        else:
+            digest = md5_file(src)
+            req, status = _match_requirement_for_candidate(src.name, digest, cat)
+            candidates.append(
+                BiosCandidate(
+                    source_label=src.name,
+                    archive_member=None,
+                    requirement=req,
+                    actual_md5=digest,
+                    size_bytes=file_size,
+                    status=status,
+                )
+            )
     return candidates
 
 
@@ -464,14 +507,32 @@ def is_in_downloads_folder(path: Path, downloads_dir: Optional[Path] = None) -> 
         return False
 
 
-def _write_bytes_atomic(dest: Path, data: bytes) -> None:
+def _make_backup_path(dest: Path, now: datetime) -> Path:
+    stamp = now.strftime("%Y%m%d-%H%M%S")
+    base = dest.with_name(f"{dest.name}.bak-{stamp}")
+    if not base.exists():
+        return base
+    counter = 2
+    while True:
+        cand = dest.with_name(f"{dest.name}.bak-{stamp}-{counter}")
+        if not cand.exists():
+            return cand
+        counter += 1
+
+
+def _write_bytes_no_overwrite(dest: Path, data: bytes) -> None:
+    """Atomically create a new binary file without ever overwriting an existing destination."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(dest.name + ".gvs_tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(dest), flags, 0o644)
     try:
-        tmp.write_bytes(data)
-        os.replace(tmp, dest)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
     except Exception:
-        tmp.unlink(missing_ok=True)
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
 
 
@@ -480,14 +541,21 @@ def install_bios_from_source(
     bios_dir: Path,
     catalog: Optional[BiosCatalog] = None,
     allow_mismatch_override: bool = False,
+    allow_replace_verified_ok: bool = False,
     manifest_dir: Optional[Path] = Path(DEFAULT_MANIFEST_DIR),
     downloads_dir: Optional[Path] = None,
     now: Optional[datetime] = None,
+    max_file_bytes: int = MAX_BIOS_FILE_BYTES,
 ) -> BiosInstallResult:
     """
     Verify MD5 hashes BEFORE copying BIOS files from a local file or .zip into `bios_dir`.
-    Refuses hash mismatches unless `allow_mismatch_override=True`.
-    Immediately re-scans `bios_dir` and attaches `updated_report`.
+    - Refuses hash mismatches unless `allow_mismatch_override=True`.
+    - Never silently overwrites an existing BIOS file:
+      * Same MD5 -> skip.
+      * Existing file currently verifies OK & incoming is a mismatch -> refuse unless `allow_replace_verified_ok=True`.
+      * Otherwise back up existing file as `<name>.bak-YYYYMMDD-HHMMSS` and log `bios_backup` in the manifest CSV
+        before writing the new file.
+    - Immediately re-scans `bios_dir` and attaches `updated_report`.
     """
     cat = catalog or load_bios_catalog()
     src = Path(source_path)
@@ -497,7 +565,7 @@ def install_bios_from_source(
         source_in_downloads=is_in_downloads_folder(src, downloads_dir=downloads_dir),
     )
 
-    candidates = inspect_bios_source(src, catalog=cat)
+    candidates = inspect_bios_source(src, catalog=cat, max_file_bytes=max_file_bytes)
     dt = now or datetime.now(timezone.utc)
     batch_ts = dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     manifest_path = get_manifest_path(Path(manifest_dir), now=dt) if manifest_dir is not None else None
@@ -505,6 +573,9 @@ def install_bios_from_source(
     zf_ctx = zipfile.ZipFile(src, "r") if src.suffix.lower() == ".zip" else None
     try:
         for cand in candidates:
+            if cand.status == "oversized":
+                result.skipped_oversized.append(cand)
+                continue
             if cand.status == "unrecognized" or cand.requirement is None:
                 result.unrecognized.append(cand)
                 continue
@@ -520,19 +591,53 @@ def install_bios_from_source(
 
             try:
                 if zf_ctx is not None and cand.archive_member is not None:
-                    raw = zf_ctx.read(cand.archive_member)
+                    info = zf_ctx.getinfo(cand.archive_member)
+                    if info.file_size > max_file_bytes:
+                        result.skipped_oversized.append(cand)
+                        continue
+                    raw = zf_ctx.read(info)
                     src_desc = f"{src}!{cand.archive_member}"
                 else:
+                    if src.stat().st_size > max_file_bytes:
+                        result.skipped_oversized.append(cand)
+                        continue
                     raw = src.read_bytes()
                     src_desc = str(src)
 
                 # Double-check MD5 right before writing
                 verify_md5 = md5_bytes(raw)
-                if not req.matches_md5(verify_md5) and not allow_mismatch_override:
+                incoming_matches = req.matches_md5(verify_md5)
+                if not incoming_matches and not allow_mismatch_override:
                     result.refused_mismatches.append(cand)
                     continue
 
-                _write_bytes_atomic(dest, raw)
+                # Never silently overwrite an existing BIOS file
+                if dest.exists():
+                    existing_md5 = md5_file(dest)
+                    if existing_md5 == verify_md5:
+                        result.skipped_existing.append((req, dest))
+                        continue
+                    existing_is_verified_ok = (not req.md5_varies) and req.matches_md5(existing_md5)
+                    if existing_is_verified_ok and not incoming_matches and not allow_replace_verified_ok:
+                        result.refused_verified_overwrite.append(cand)
+                        continue
+
+                    # Back up the existing file first and log it in the manifest CSV
+                    existing_sha256 = sha256_file(dest)
+                    backup_path = _make_backup_path(dest, dt)
+                    _verified_move_no_overwrite(dest, backup_path, expected_sha256=existing_sha256)
+                    if manifest_path is not None:
+                        append_manifest_row(
+                            manifest_path,
+                            batch_ts,
+                            "bios_backup",
+                            str(dest),
+                            str(backup_path),
+                            existing_sha256,
+                        )
+                    result.backups.append((req, dest, backup_path))
+
+                _write_bytes_no_overwrite(dest, raw)
                 sha256_hex = hashlib.sha256(raw).hexdigest().lower()
                 if manifest_path is not None:
                     append_manifest_row(
@@ -549,6 +654,15 @@ def install_bios_from_source(
     finally:
         if zf_ctx is not None:
             zf_ctx.close()
+
+    result.source_fully_installed = bool(
+        (result.installed or result.skipped_existing)
+        and not result.refused_mismatches
+        and not result.refused_verified_overwrite
+        and not result.unrecognized
+        and not result.skipped_oversized
+        and not result.errors
+    )
 
     # Immediately re-scan BIOS folder so callers have the up-to-date missing list
     result.updated_report = scan_bios_directory(target_root, catalog=cat)

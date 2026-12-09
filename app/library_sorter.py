@@ -5,6 +5,7 @@ import ctypes
 import hashlib
 import os
 import re
+import secrets
 import shutil
 import unicodedata
 from dataclasses import dataclass, field
@@ -709,8 +710,119 @@ class UndoResult:
     batch_timestamp: str = ""
     restored_moves: int = 0
     recycled_m3u: int = 0
+    skipped_mismatches: int = 0
     recycled_notes: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+
+
+def compute_target_fingerprints(target: Path) -> dict[str, str]:
+    """Snapshot resolved path -> SHA-256 for every file under `target` at audit time."""
+    return {str(fp.resolve()): sha256_file(fp) for fp in _collect_candidate_files(target)}
+
+
+def verify_audit_fingerprints(target: Path, expected: dict[str, str]) -> tuple[bool, str]:
+    """Re-verify every file in `target` still matches its audited SHA-256 snapshot."""
+    current = compute_target_fingerprints(target)
+    if not expected:
+        return False, "No audited file hashes were recorded; please run Security Auditor first."
+    for fpath, digest in current.items():
+        if fpath not in expected:
+            return False, f"File was added after the last audit: {Path(fpath).name}. Please re-audit."
+        if expected[fpath] != digest:
+            return False, f"File changed after the last audit (SHA-256 mismatch): {Path(fpath).name}. Please re-audit."
+    return True, ""
+
+
+def _write_text_no_overwrite(dest: Path, content: str) -> None:
+    """Atomically create a new UTF-8 text file without ever overwriting an existing file."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(str(dest), flags, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+    except Exception:
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _verified_move_no_overwrite(
+    src: Path,
+    dest: Path,
+    expected_sha256: str = "",
+    force_copy: bool = False,
+) -> str:
+    """
+    Safely move `src` to `dest` without ever overwriting an existing `dest`.
+    - For same-device moves (when not `force_copy`), tries atomic `os.link` (fails on existing dest),
+      verifies SHA-256, then removes `src`.
+    - For cross-drive moves (or fallback), copies to a unique temp file in `dest.parent`,
+      verifies SHA-256 against `expected_sha256`, commits to `dest` without overwriting,
+      and only then removes `src` (cleaning up any temp file on failure).
+    """
+    src = Path(src)
+    dest = Path(dest)
+    if not src.is_file():
+        raise FileNotFoundError(f"Source file missing: {src}")
+    if dest.exists():
+        raise FileExistsError(f"Refused to overwrite existing destination: {dest}")
+
+    expected = (expected_sha256 or sha256_file(src)).lower()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    # Fast same-volume atomic non-overwriting path via hard link
+    if not force_copy:
+        try:
+            if src.stat().st_dev == dest.parent.stat().st_dev:
+                os.link(str(src), str(dest))
+                try:
+                    actual = sha256_file(dest)
+                    if actual != expected:
+                        dest.unlink(missing_ok=True)
+                        raise RuntimeError(
+                            f"Post-move SHA-256 mismatch for '{dest.name}': expected {expected}, got {actual}"
+                        )
+                except Exception:
+                    dest.unlink(missing_ok=True)
+                    raise
+                src.unlink()
+                return actual
+        except FileExistsError:
+            raise
+        except OSError:
+            # Cross-drive (EXDEV) or filesystem without hard links — fall through to verified copy
+            pass
+
+    # Cross-drive safe copy -> verify SHA-256 -> non-overwriting commit -> delete source
+    tmp_path = dest.parent / f".{dest.name}.gvs_tmp_{os.getpid()}_{secrets.token_hex(6)}"
+    try:
+        shutil.copy2(str(src), str(tmp_path))
+        copied_sha = sha256_file(tmp_path)
+        if copied_sha != expected:
+            raise RuntimeError(
+                f"Cross-drive copy SHA-256 verification failed for '{dest.name}': "
+                f"expected {expected}, got {copied_sha}"
+            )
+        # Commit tmp_path -> dest without overwriting an existing destination
+        try:
+            os.link(str(tmp_path), str(dest))
+            tmp_path.unlink(missing_ok=True)
+        except FileExistsError:
+            raise FileExistsError(f"Refused to overwrite existing destination: {dest}")
+        except OSError:
+            # Filesystem without hard links (e.g. FAT32/exFAT): re-check and rename (os.rename never overwrites on Windows)
+            if dest.exists():
+                raise FileExistsError(f"Refused to overwrite existing destination: {dest}")
+            os.rename(str(tmp_path), str(dest))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    src.unlink()
+    return copied_sha
 
 
 def _collect_candidate_files(target: Path) -> list[Path]:
@@ -761,15 +873,21 @@ def build_sort_plan(
     system_id: str,
     better_on_pc_list: Iterable[str] = DEFAULT_BETTER_ON_PC_TITLES,
     audit_passed: bool = True,
+    verified_fingerprints: Optional[dict[str, str]] = None,
 ) -> SortPlan:
     """
     Build a dry-run SortPlan for `target` without touching the filesystem.
-    Enforces audit_passed gate and media junction protection.
+    Enforces audit_passed gate, optional SHA-256 audit-time fingerprint verification,
+    and media junction protection.
     """
     if not audit_passed:
         raise AuditNotVerifiedError(
             "Only files that passed the security audit (verdict PASS) can be sorted into the library."
         )
+    if verified_fingerprints is not None:
+        ok, reason = verify_audit_fingerprints(Path(target), verified_fingerprints)
+        if not ok:
+            raise AuditNotVerifiedError(reason)
 
     norm_sys = (system_id or "").strip().lower()
     if not norm_sys:
@@ -812,12 +930,8 @@ def build_sort_plan(
             and len(disc_groups.get((tag_cls.subfolder, disc_title), [])) >= 2
         )
 
-        if is_multidisc and disc_title is not None:
-            dest_dir = base_dir / disc_title
-        else:
-            dest_dir = base_dir
-
-        intended_dest = dest_dir / fp.name
+        # Keep ALL folders flat: both discs and <Title>.m3u live directly in base_dir (no Title\ subfolder)
+        intended_dest = base_dir / fp.name
         assert_not_media_path(rom_root, norm_sys, intended_dest)
 
         if bpc_match:
@@ -842,12 +956,12 @@ def build_sort_plan(
                     source=fp,
                     destination=intended_dest,
                     action="flag_non_game",
-                    rule=f"Non-game content ({non_game_cat}) — offered for Recycle Bin",
+                    rule=f"Non-game content ({non_game_cat}) — flagged (opt in to Recycle Bin)",
                     subfolder=tag_cls.subfolder,
                     system_id=norm_sys,
                     flagged=True,
                     flag_reason=f"Non-game: {non_game_cat}",
-                    user_choice="recycle",
+                    user_choice="skip",
                 )
             )
             continue
@@ -857,7 +971,7 @@ def build_sort_plan(
 
         rule_txt = tag_cls.rule_label
         if is_multidisc and disc_title is not None:
-            rule_txt = f"{rule_txt} (multi-disc set -> {disc_title}/)"
+            rule_txt = f"{rule_txt} (flat multi-disc -> {disc_title}.m3u)"
         elif norm_sys in NO_M3U_SYSTEMS and disc_title is not None:
             rule_txt = f"{rule_txt} (flat 3DO disc — no .m3u)"
         if conflict_reason:
@@ -878,13 +992,13 @@ def build_sort_plan(
             )
         )
 
-        # Queue .m3u playlist creation once per multi-disc group (never for 3do)
+        # Queue flat <Title>.m3u playlist directly in base_dir once per multi-disc group (never for 3do)
         if is_multidisc and disc_title is not None:
             group_key = (tag_cls.subfolder, disc_title)
             if group_key not in m3u_created_groups:
                 m3u_created_groups.add(group_key)
                 group_files = disc_groups[group_key]
-                m3u_dest = (base_dir / disc_title) / f"{disc_title}.m3u"
+                m3u_dest = base_dir / f"{disc_title}.m3u"
                 assert_not_media_path(rom_root, norm_sys, m3u_dest)
                 m3u_body = build_m3u_content([gf.name for gf in group_files])
                 pending_m3u.append(
@@ -892,7 +1006,7 @@ def build_sort_plan(
                         source=fp.parent,
                         destination=m3u_dest,
                         action="create_m3u",
-                        rule=f"Build multi-disc playlist ({len(group_files)} discs)",
+                        rule=f"Build flat multi-disc playlist ({len(group_files)} discs)",
                         subfolder=tag_cls.subfolder,
                         system_id=norm_sys,
                         sha256=hashlib.sha256(m3u_body.encode("utf-8")).hexdigest(),
@@ -947,7 +1061,7 @@ def execute_sort_plan(
         choice = (item.user_choice or "").strip().lower()
 
         # Respect user's explicit per-row override (skip / recycle / sort)
-        if choice == "skip" or (not choice and item.action in ("skip_duplicate", "skip_better_on_pc")):
+        if choice == "skip" or (not choice and item.action in ("skip_duplicate", "skip_better_on_pc", "flag_non_game")):
             result.skipped += 1
             continue
 
@@ -968,23 +1082,36 @@ def execute_sort_plan(
             if item.destination is None:
                 continue
             try:
-                assert_not_media_path(plan.rom_root, plan.system_id, item.destination)
-                if item.destination.exists():
-                    existing_sha = sha256_file(item.destination)
+                target_m3u = item.destination
+                assert_not_media_path(plan.rom_root, plan.system_id, target_m3u)
+                if target_m3u.exists():
+                    existing_sha = sha256_file(target_m3u)
                     if existing_sha == item.sha256:
                         result.skipped += 1
                         continue
                     short = item.sha256[:8]
-                    item.destination = item.destination.with_name(f"{item.destination.stem} [conflict-{short}].m3u")
+                    candidate = target_m3u.with_name(f"{target_m3u.stem} [conflict-{short}].m3u")
+                    counter = 2
+                    while candidate.exists():
+                        if sha256_file(candidate) == item.sha256:
+                            result.skipped += 1
+                            candidate = None  # type: ignore[assignment]
+                            break
+                        candidate = target_m3u.with_name(f"{target_m3u.stem} [conflict-{short}-{counter}].m3u")
+                        counter += 1
+                    if candidate is None:
+                        continue
+                    target_m3u = candidate
                     result.conflicts_kept += 1
-                item.destination.parent.mkdir(parents=True, exist_ok=True)
-                item.destination.write_text(item.m3u_content, encoding="utf-8")
+                assert_not_media_path(plan.rom_root, plan.system_id, target_m3u)
+                _write_text_no_overwrite(target_m3u, item.m3u_content)
+                item.destination = target_m3u
                 append_manifest_row(
                     manifest_path,
                     batch_ts,
                     "create_m3u",
                     "",
-                    str(item.destination),
+                    str(target_m3u),
                     item.sha256,
                 )
                 result.m3u_created += 1
@@ -1005,8 +1132,7 @@ def execute_sort_plan(
                 result.skipped += 1
                 continue
 
-            final_dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(item.source), str(final_dest))
+            _verified_move_no_overwrite(item.source, final_dest, expected_sha256=src_sha)
             append_manifest_row(
                 manifest_path,
                 batch_ts,
@@ -1084,13 +1210,22 @@ def undo_last_sort(
         act = row.get("action", "")
         src = Path(row["source"]) if row.get("source") else None
         dst = Path(row["destination"]) if row.get("destination") else None
+        expected_sha = (row.get("sha256") or "").strip().lower()
 
         if act == "create_m3u" and dst is not None:
             try:
                 if dst.exists():
+                    if expected_sha:
+                        actual_sha = sha256_file(dst)
+                        if actual_sha != expected_sha:
+                            undo_res.skipped_mismatches += 1
+                            undo_res.errors.append(
+                                f"SHA-256 mismatch for playlist '{dst}' "
+                                f"(expected {expected_sha[:12]}..., found {actual_sha[:12]}...) — skipped."
+                            )
+                            continue
                     recycle_fn(dst)
                     undo_res.recycled_m3u += 1
-                    # Clean up empty parent folder if all discs are moved back afterwards
             except Exception as exc:
                 undo_res.errors.append(f"Could not recycle generated playlist {dst}: {exc}")
 
@@ -1099,24 +1234,26 @@ def undo_last_sort(
                 if not dst.exists():
                     undo_res.errors.append(f"Cannot undo move; file missing at destination: {dst}")
                     continue
+                if expected_sha:
+                    actual_sha = sha256_file(dst)
+                    if actual_sha != expected_sha:
+                        undo_res.skipped_mismatches += 1
+                        undo_res.errors.append(
+                            f"SHA-256 mismatch for '{dst}' "
+                            f"(expected {expected_sha[:12]}..., found {actual_sha[:12]}...) — skipped restore."
+                        )
+                        continue
                 if src.exists():
                     undo_res.errors.append(f"Refused to overwrite existing file at original path: {src}")
                     continue
-                src.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(dst), str(src))
+                _verified_move_no_overwrite(dst, src, expected_sha256=expected_sha)
                 undo_res.restored_moves += 1
-                # Remove now-empty per-game multi-disc folder if applicable (never delete non-empty dirs)
-                try:
-                    if dst.parent.exists() and not any(dst.parent.iterdir()):
-                        dst.parent.rmdir()
-                except OSError:
-                    pass
             except Exception as exc:
                 undo_res.errors.append(f"Failed to restore {dst} -> {src}: {exc}")
 
         elif act == "recycle" and src is not None:
             undo_res.recycled_notes.append(
-                f"'{src.name}' was sent to the Windows Recycle Bin (restore it from the Recycle Bin)."
+                f"Restore from Windows Recycle Bin: {src}"
             )
 
     append_manifest_row(target_manifest, undo_ts, "undo_batch", "", last_ts, "")

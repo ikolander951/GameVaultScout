@@ -145,6 +145,12 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
             self.assertEqual(len(by_action["skip_better_on_pc"]), 1)
             self.assertEqual(len(by_action["flag_non_game"]), 1)
 
+            # Fix #5: non-game items must NOT be preselected for Recycle Bin (default skip; user must opt in)
+            non_game_item = by_action["flag_non_game"][0]
+            self.assertEqual(non_game_item.user_choice, "skip")
+            # User explicitly opts in to recycle this non-game disc
+            non_game_item.user_choice = "recycle"
+
             recycled: list[Path] = []
             trash_dir = root / "fake_recycle_bin"
             trash_dir.mkdir()
@@ -162,11 +168,13 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
             self.assertEqual(res.recycled, 1)
             self.assertEqual(res.skipped, 1)
 
-            # Flat single-disc check
+            # Flat single-disc AND flat multi-disc directly in roms\ps1\ (NO Title\ subfolder!)
             self.assertTrue((roms / "ps1" / "Castlevania - Symphony of the Night (USA).chd").is_file())
-            # Multi-disc folder + ordered .m3u check
-            ff7_dir = roms / "ps1" / "Final Fantasy VII (USA)"
-            m3u_path = ff7_dir / "Final Fantasy VII (USA).m3u"
+            self.assertTrue((roms / "ps1" / "Final Fantasy VII (USA) (Disc 1).chd").is_file())
+            self.assertTrue((roms / "ps1" / "Final Fantasy VII (USA) (Disc 2).chd").is_file())
+            self.assertTrue((roms / "ps1" / "Final Fantasy VII (USA) (Disc 3).chd").is_file())
+            self.assertFalse((roms / "ps1" / "Final Fantasy VII (USA)").exists())
+            m3u_path = roms / "ps1" / "Final Fantasy VII (USA).m3u"
             self.assertTrue(m3u_path.is_file())
             self.assertEqual(
                 m3u_path.read_text(encoding="utf-8").splitlines(),
@@ -195,16 +203,17 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
             self.assertEqual(actions.count("recycle"), 1)
             self.assertTrue(all(len(r["sha256"]) == 64 for r in rows))
 
-            # Undo last sort replays moves and recycles generated .m3u
+            # Undo last sort verifies hashes, replays moves, recycles generated .m3u, and reports full original path
             undo_res = ls.undo_last_sort(manifest_dir=tools, recycle_fn=fake_recycle)
             self.assertEqual(undo_res.errors, [])
             self.assertEqual(undo_res.restored_moves, 4)
             self.assertEqual(undo_res.recycled_m3u, 1)
+            self.assertEqual(undo_res.skipped_mismatches, 0)
             self.assertEqual(len(undo_res.recycled_notes), 1)
+            self.assertIn(str(ps1_stage / "Official PlayStation Magazine Coverdisc 04 (USA).chd"), undo_res.recycled_notes[0])
             self.assertTrue((ps1_stage / "Castlevania - Symphony of the Night (USA).chd").is_file())
             self.assertTrue((ps1_stage / "Final Fantasy VII (USA) (Disc 1).chd").is_file())
             self.assertFalse(m3u_path.exists())
-            self.assertFalse(ff7_dir.exists())
 
             # Second undo finds nothing left to undo
             undo_again = ls.undo_last_sort(manifest_dir=tools, recycle_fn=fake_recycle)
@@ -225,6 +234,122 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
             self.assertTrue((roms / "3do" / "Wing Commander III (USA) (Disc 1).iso").is_file())
             self.assertTrue((roms / "3do" / "Wing Commander III (USA) (Disc 2).iso").is_file())
             self.assertEqual(list((roms / "3do").rglob("*.m3u")), [])
+
+    def test_cross_drive_verified_move_and_refuse_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src.bin"
+            src.write_bytes(b"CROSS_DRIVE_ROM_BYTES")
+            expected_sha = ls.sha256_file(src)
+            dest = root / "dest_dir" / "dst.bin"
+
+            # Force copy-then-delete path (simulating cross-drive move)
+            actual = ls._verified_move_no_overwrite(src, dest, expected_sha256=expected_sha, force_copy=True)
+            self.assertEqual(actual, expected_sha)
+            self.assertTrue(dest.is_file())
+            self.assertFalse(src.exists())
+            self.assertEqual(dest.read_bytes(), b"CROSS_DRIVE_ROM_BYTES")
+            self.assertEqual(list(dest.parent.glob("*.gvs_tmp_*")), [])
+
+            # Refuses to overwrite existing destination
+            src2 = root / "src2.bin"
+            src2.write_bytes(b"NEW_DATA")
+            with self.assertRaises(FileExistsError):
+                ls._verified_move_no_overwrite(src2, dest, force_copy=True)
+            self.assertTrue(src2.is_file())
+            self.assertEqual(dest.read_bytes(), b"CROSS_DRIVE_ROM_BYTES")
+
+            # Fails & leaves source untouched + cleans temp file on SHA-256 mismatch
+            dest_bad = root / "dest_dir" / "bad.bin"
+            with self.assertRaises(RuntimeError):
+                ls._verified_move_no_overwrite(src2, dest_bad, expected_sha256="0" * 64, force_copy=True)
+            self.assertTrue(src2.is_file())
+            self.assertFalse(dest_bad.exists())
+            self.assertEqual(list(dest_bad.parent.glob("*.gvs_tmp_*")), [])
+
+    def test_m3u_never_overwrites_existing_or_conflict_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roms = root / "roms"
+            tools = root / "tools"
+            ps1_dir = roms / "ps1"
+            ps1_dir.mkdir(parents=True)
+
+            stage = root / "stage"
+            stage.mkdir()
+            (stage / "Chrono Cross (USA) (Disc 1).chd").write_bytes(b"cc-d1")
+            (stage / "Chrono Cross (USA) (Disc 2).chd").write_bytes(b"cc-d2")
+
+            m3u_content = ls.build_m3u_content([
+                "Chrono Cross (USA) (Disc 1).chd",
+                "Chrono Cross (USA) (Disc 2).chd",
+            ])
+            import hashlib
+            short = hashlib.sha256(m3u_content.encode("utf-8")).hexdigest()[:8]
+
+            # Pre-populate both the main .m3u AND the first conflict slot with different content
+            existing_main = ps1_dir / "Chrono Cross (USA).m3u"
+            existing_main.write_text("custom-user-playlist\n", encoding="utf-8")
+            existing_c1 = ps1_dir / f"Chrono Cross (USA) [conflict-{short}].m3u"
+            existing_c1.write_text("earlier-conflict\n", encoding="utf-8")
+
+            plan = ls.build_sort_plan(stage, roms, "ps1", audit_passed=True)
+            res = ls.execute_sort_plan(plan, manifest_dir=tools, recycle_fn=lambda _p: None)
+            self.assertEqual(res.errors, [])
+            self.assertEqual(res.m3u_created, 1)
+            self.assertEqual(res.conflicts_kept, 1)
+            # Neither existing file was overwritten
+            self.assertEqual(existing_main.read_text(encoding="utf-8"), "custom-user-playlist\n")
+            self.assertEqual(existing_c1.read_text(encoding="utf-8"), "earlier-conflict\n")
+            c2 = ps1_dir / f"Chrono Cross (USA) [conflict-{short}-2].m3u"
+            self.assertTrue(c2.is_file())
+            self.assertEqual(c2.read_text(encoding="utf-8"), m3u_content)
+
+    def test_undo_verifies_sha256_and_skips_modified_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roms = root / "roms"
+            tools = root / "tools"
+            stage = root / "stage"
+            stage.mkdir()
+            (stage / "Parasite Eve (USA) (Disc 1).chd").write_bytes(b"pe-d1")
+            (stage / "Parasite Eve (USA) (Disc 2).chd").write_bytes(b"pe-d2")
+
+            plan = ls.build_sort_plan(stage, roms, "ps1", audit_passed=True)
+            ls.execute_sort_plan(plan, manifest_dir=tools, recycle_fn=lambda _p: None)
+
+            # Tamper with Disc 2 and the .m3u after sort
+            tampered_disc2 = roms / "ps1" / "Parasite Eve (USA) (Disc 2).chd"
+            tampered_disc2.write_bytes(b"USER_EDITED_OR_CORRUPTED")
+            tampered_m3u = roms / "ps1" / "Parasite Eve (USA).m3u"
+            tampered_m3u.write_text("user edited playlist\n", encoding="utf-8")
+
+            recycled: list[Path] = []
+            undo_res = ls.undo_last_sort(manifest_dir=tools, recycle_fn=recycled.append)
+            self.assertEqual(undo_res.restored_moves, 1)
+            self.assertEqual(undo_res.recycled_m3u, 0)
+            self.assertEqual(undo_res.skipped_mismatches, 2)
+            self.assertTrue(any("SHA-256 mismatch" in e for e in undo_res.errors))
+            # Unmodified Disc 1 restored; tampered Disc 2 & .m3u left untouched
+            self.assertTrue((stage / "Parasite Eve (USA) (Disc 1).chd").is_file())
+            self.assertFalse((stage / "Parasite Eve (USA) (Disc 2).chd").exists())
+            self.assertEqual(tampered_disc2.read_bytes(), b"USER_EDITED_OR_CORRUPTED")
+            self.assertEqual(tampered_m3u.read_text(encoding="utf-8"), "user edited playlist\n")
+            self.assertEqual(recycled, [])
+
+    def test_audit_fingerprint_verification_rejects_post_audit_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / "stage"
+            stage.mkdir()
+            rom = stage / "Super Mario 64 (USA).z64"
+            rom.write_bytes(b"\x80\x37\x12\x40" + b"GOOD")
+            fps = ls.compute_target_fingerprints(stage)
+
+            # Modify file after audit
+            rom.write_bytes(b"\x80\x37\x12\x40" + b"TAMPERED")
+            with self.assertRaises(ls.AuditNotVerifiedError):
+                ls.build_sort_plan(stage, root / "roms", "n64", audit_passed=True, verified_fingerprints=fps)
 
     def test_never_overwrite_same_hash_skip_and_diff_hash_keep_both(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

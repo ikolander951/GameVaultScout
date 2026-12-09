@@ -71,6 +71,7 @@ from bios_checker import (
     DEFAULT_BIOS_DIR,
     STATUS_MISSING,
     STATUS_OK,
+    STATUS_PRESENT_UNVERIFIABLE,
     STATUS_UNKNOWN_EXTRA,
     STATUS_WRONG_HASH,
     BiosScanReport,
@@ -79,6 +80,7 @@ from bios_checker import (
     inspect_bios_source,
     install_bios_from_source,
     load_bios_catalog,
+    md5_file,
     recycle_bios_source,
     scan_bios_directory,
 )
@@ -91,6 +93,7 @@ from library_sorter import (
     SortExecutionResult,
     SortPlan,
     build_sort_plan,
+    compute_target_fingerprints,
     detect_system_for_path,
     execute_sort_plan,
     send_to_recycle_bin,
@@ -645,6 +648,7 @@ class SortPreviewDialog(QDialog):
         manifest_dir: Path,
         better_on_pc_list: list[str],
         initial_system: str = "",
+        verified_fingerprints: Optional[dict[str, str]] = None,
         app_icon: Optional[QIcon] = None,
     ) -> None:
         super().__init__(parent)
@@ -652,6 +656,7 @@ class SortPreviewDialog(QDialog):
         self.rom_root = Path(rom_root)
         self.manifest_dir = Path(manifest_dir)
         self.better_on_pc_list = list(better_on_pc_list)
+        self.verified_fingerprints = verified_fingerprints
         self.plan: Optional[SortPlan] = None
         self.exec_result: Optional[SortExecutionResult] = None
         self._row_combos: list[tuple[int, QComboBox]] = []
@@ -738,6 +743,7 @@ class SortPreviewDialog(QDialog):
                 system_id=sys_id,
                 better_on_pc_list=self.better_on_pc_list,
                 audit_passed=True,
+                verified_fingerprints=self.verified_fingerprints,
             )
         except Exception as exc:
             self.plan = None
@@ -774,8 +780,8 @@ class SortPreviewDialog(QDialog):
                 combo.addItem("Sort Anyway", "sort")
                 combo.addItem("Recycle Bin", "recycle")
             elif item.action == "flag_non_game":
+                combo.addItem("Skip (Non-game)", "skip")
                 combo.addItem("Recycle Bin", "recycle")
-                combo.addItem("Skip", "skip")
                 combo.addItem("Sort Anyway", "sort")
             else:
                 combo.addItem("Sort", "sort")
@@ -847,7 +853,7 @@ class GameVaultScoutWindow(QMainWindow):
         self.audit_worker: Optional[StandaloneAuditWorker] = None
         self.update_check_worker: Optional[UpdateCheckWorker] = None
         self._latest_update_info: Optional[UpdateInfo] = None
-        self._verified_audit_paths: dict[str, str] = {}
+        self._verified_audit_records: dict[str, tuple[str, dict[str, str]]] = {}
         self._last_bios_report: Optional[BiosScanReport] = None
         self.tray_icon: Optional[QSystemTrayIcon] = None
 
@@ -3123,7 +3129,13 @@ class GameVaultScoutWindow(QMainWindow):
             f"{report.target_path.name}: {report.structure_matched or report.verdict}",
         )
         if report.verdict == "PASS" and bool(self.config.get("auto_sort_verified", False)):
-            self._open_sort_preview(report.target_path, initial_system=report.system_id)
+            rec = self._verified_audit_records.get(str(report.target_path.resolve()))
+            fps = rec[1] if rec else compute_target_fingerprints(report.target_path)
+            self._open_sort_preview(
+                report.target_path,
+                initial_system=report.system_id,
+                verified_fingerprints=fps,
+            )
 
     def _on_dl_failed(self, err: str) -> None:
         self.download_banner.finish()
@@ -3203,7 +3215,10 @@ class GameVaultScoutWindow(QMainWindow):
     def _display_audit_report(self, report: AuditReport) -> None:
         self.last_report = report
         if report.verdict == "PASS":
-            self._verified_audit_paths[str(report.target_path.resolve())] = report.system_id
+            self._verified_audit_records[str(report.target_path.resolve())] = (
+                report.system_id,
+                compute_target_fingerprints(report.target_path),
+            )
         self.audit_path_input.setText(str(report.target_path))
         self.audit_path_input.setCursorPosition(0)
         self.audit_path_input.setToolTip(str(report.target_path))
@@ -3501,7 +3516,12 @@ class GameVaultScoutWindow(QMainWindow):
             return [ln.strip() for ln in self.better_on_pc_edit.toPlainText().splitlines() if ln.strip()]
         return list(self.config.get("better_on_pc_list") or DEFAULT_BETTER_ON_PC_TITLES)
 
-    def _open_sort_preview(self, target: Path, initial_system: str = "") -> None:
+    def _open_sort_preview(
+        self,
+        target: Path,
+        initial_system: str = "",
+        verified_fingerprints: Optional[dict[str, str]] = None,
+    ) -> None:
         rom_root = Path(self.rom_root_input.text().strip() or DEFAULT_ROM_ROOT)
         manifest_dir = Path(self.manifest_dir_input.text().strip() or DEFAULT_MANIFEST_DIR)
         dlg = SortPreviewDialog(
@@ -3511,6 +3531,7 @@ class GameVaultScoutWindow(QMainWindow):
             manifest_dir=manifest_dir,
             better_on_pc_list=self._current_better_on_pc_list(),
             initial_system=initial_system,
+            verified_fingerprints=verified_fingerprints,
             app_icon=self._app_icon,
         )
         if dlg.exec() == QDialog.Accepted and dlg.exec_result is not None:
@@ -3535,15 +3556,21 @@ class GameVaultScoutWindow(QMainWindow):
                 "Only files that passed the security audit (verdict PASS) can be sorted into the library.",
             )
             return
-        self._open_sort_preview(self.last_report.target_path, initial_system=self.last_report.system_id)
+        rec = self._verified_audit_records.get(str(self.last_report.target_path.resolve()))
+        fps = rec[1] if rec else compute_target_fingerprints(self.last_report.target_path)
+        self._open_sort_preview(
+            self.last_report.target_path,
+            initial_system=self.last_report.system_id,
+            verified_fingerprints=fps,
+        )
 
     def _sort_selected_vault_item(self) -> None:
         entry = self._selected_vault_entry()
         if not entry:
             return
         resolved = str(entry.path.resolve())
-        verified_sys = self._verified_audit_paths.get(resolved)
-        if verified_sys is None:
+        rec = self._verified_audit_records.get(resolved)
+        if rec is None:
             QMessageBox.information(
                 self,
                 "Audit Verification Required",
@@ -3551,7 +3578,8 @@ class GameVaultScoutWindow(QMainWindow):
                 "Run 'Audit Selected' first — only files with verdict PASS can be sorted into the library.",
             )
             return
-        self._open_sort_preview(entry.path, initial_system=verified_sys)
+        verified_sys, fingerprints = rec
+        self._open_sort_preview(entry.path, initial_system=verified_sys, verified_fingerprints=fingerprints)
 
     def _undo_last_sort(self) -> None:
         manifest_dir = Path(self.manifest_dir_input.text().strip() or DEFAULT_MANIFEST_DIR)
@@ -3564,6 +3592,7 @@ class GameVaultScoutWindow(QMainWindow):
             f"Replayed batch {res.batch_timestamp}:",
             f"  Restored moved files: {res.restored_moves}",
             f"  Recycled generated .m3u files: {res.recycled_m3u}",
+            f"  Skipped due to SHA-256 mismatch: {res.skipped_mismatches}",
         ]
         if res.recycled_notes:
             lines.append("")
@@ -3819,6 +3848,7 @@ class GameVaultScoutWindow(QMainWindow):
 
         tone_map = {
             STATUS_OK: "success",
+            STATUS_PRESENT_UNVERIFIABLE: "accent",
             STATUS_WRONG_HASH: "danger",
             STATUS_MISSING: "warning",
             STATUS_UNKNOWN_EXTRA: "accent",
@@ -3881,6 +3911,7 @@ class GameVaultScoutWindow(QMainWindow):
 
         mismatches = [c for c in candidates if c.status == "mismatch" and c.requirement is not None]
         allow_override = False
+        allow_replace_verified_ok = False
         if mismatches:
             details = "\n".join(
                 f"  - {c.source_label} -> {c.requirement.filename}\n"
@@ -3894,16 +3925,38 @@ class GameVaultScoutWindow(QMainWindow):
                 "BIOS MD5 Hash Mismatch",
                 "The following BIOS file(s) failed MD5 verification BEFORE copying:\n\n"
                 f"{details}\n\n"
-                "Refuse mismatched files (recommended), or click Yes to override and install them anyway?",
+                "Refuse mismatched files (recommended), or click Yes to override and install them anyway?\n"
+                "(Any existing BIOS file will be backed up as <name>.bak-YYYYMMDD-HHMMSS first.)",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
             allow_override = ans == QMessageBox.Yes
 
+            if allow_override:
+                verified_conflicts = []
+                for c in mismatches:
+                    if c.requirement is None or c.requirement.md5_varies:
+                        continue
+                    existing = bios_dir / Path(c.requirement.filename)
+                    if existing.is_file() and c.requirement.matches_md5(md5_file(existing)):
+                        verified_conflicts.append(c.requirement.filename)
+                if verified_conflicts:
+                    ans2 = QMessageBox.warning(
+                        self,
+                        "Confirm Replacing Verified Good BIOS",
+                        "The following existing BIOS file(s) CURRENTLY VERIFY AS OK:\n\n"
+                        + "\n".join(f"  - {fn}" for fn in verified_conflicts)
+                        + "\n\nAre you sure you want to back them up and replace them with mismatched files?",
+                        QMessageBox.Yes | QMessageBox.No,
+                        QMessageBox.No,
+                    )
+                    allow_replace_verified_ok = ans2 == QMessageBox.Yes
+
         res = install_bios_from_source(
             source_path=src,
             bios_dir=bios_dir,
             allow_mismatch_override=allow_override,
+            allow_replace_verified_ok=allow_replace_verified_ok,
             manifest_dir=manifest_dir,
         )
 
@@ -3913,11 +3966,30 @@ class GameVaultScoutWindow(QMainWindow):
             self._render_bios_table()
 
         if res.installed and res.source_in_downloads:
+            if res.source_fully_installed:
+                prompt_text = (
+                    f"Installed {len(res.installed)} BIOS file(s) from your Downloads folder:\n{src}\n\n"
+                    "Send the source file in Downloads to the Windows Recycle Bin (logged in manifest CSV)?"
+                )
+            else:
+                leftover = []
+                if res.refused_mismatches or res.refused_verified_overwrite:
+                    leftover.append(
+                        f"{len(res.refused_mismatches) + len(res.refused_verified_overwrite)} refused mismatch(es)"
+                    )
+                if res.unrecognized:
+                    leftover.append(f"{len(res.unrecognized)} unrecognized member(s)")
+                if res.skipped_oversized:
+                    leftover.append(f"{len(res.skipped_oversized)} oversized member(s)")
+                prompt_text = (
+                    f"Installed {len(res.installed)} BIOS file(s) from:\n{src}\n\n"
+                    f"Note: this archive still contains {', '.join(leftover)} that were NOT installed.\n"
+                    "Send the entire source archive in Downloads to the Windows Recycle Bin anyway?"
+                )
             ans = QMessageBox.question(
                 self,
                 "Recycle Source File?",
-                f"Installed {len(res.installed)} BIOS file(s) from your Downloads folder:\n{src}\n\n"
-                "Send the source file in Downloads to the Windows Recycle Bin (logged in manifest CSV)?",
+                prompt_text,
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
@@ -3929,8 +4001,10 @@ class GameVaultScoutWindow(QMainWindow):
 
         missing_left = len(res.updated_report.missing_entries()) if res.updated_report else 0
         summary = (
-            f"Installed: {len(res.installed)} · Refused mismatches: {len(res.refused_mismatches)} · "
-            f"Unrecognized: {len(res.unrecognized)} · Remaining missing/wrong: {missing_left}"
+            f"Installed: {len(res.installed)} · Backed up: {len(res.backups)} · "
+            f"Skipped identical: {len(res.skipped_existing)} · "
+            f"Refused mismatches: {len(res.refused_mismatches) + len(res.refused_verified_overwrite)} · "
+            f"Remaining missing/wrong: {missing_left}"
         )
         if res.errors:
             QMessageBox.warning(self, "BIOS Install Finished with Errors", summary + "\n\n" + "\n".join(res.errors))
