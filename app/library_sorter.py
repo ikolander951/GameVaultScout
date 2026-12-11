@@ -623,7 +623,7 @@ def _build_descriptor_units(files: list[Path]) -> dict[Path, list[Path]]:
 # Rule 3: Editable "Better on PC" Skip List
 # ---------------------------------------------------------------------------
 
-# Smart alias patterns for the issue's shorthand seed entries
+# Tightened alias patterns for the issue's shorthand seed entries (excludes distinct handheld/classic originals)
 _SEED_ALIAS_PATTERNS: dict[str, tuple[str, ...]] = {
     "ffx x 2": (
         r"\bfinal fantasy x\b",
@@ -631,21 +631,22 @@ _SEED_ALIAS_PATTERNS: dict[str, tuple[str, ...]] = {
         r"\bfinal fantasy 10\b",
         r"\bffx\b",
     ),
-    "kingdom hearts": (r"\bkingdom hearts\b",),
-    "okami": (r"\bokami\b",),
+    "kingdom hearts": (
+        r"^kingdom hearts(?:\s+(?:final mix|ii|2|iii|3|hd|1 5|2 5|2 8|birth by sleep|re chain of memories|dream drop distance|melody of memory))(?:\b|$)",
+        r"^kingdom hearts$",
+    ),
+    "okami": (r"\bokami(?:\s+hd)?\b",),
     "disgaea": (r"\bdisgaea\b",),
     "smt nocturne hd": (
-        r"\bsmt nocturne\b",
-        r"\bshin megami tensei(?:\s+iii)?\s+nocturne\b",
-        r"\blucifer s call\b",
+        r"\bsmt\s+(?:iii\s+)?nocturne\s+hd\b",
+        r"\bshin megami tensei(?:\s+iii)?\s+nocturne\s+hd(?:\s+remaster)?\b",
     ),
     "persona 3 reload": (
-        r"\bpersona 3\b",
-        r"\bshin megami tensei persona 3\b",
+        r"\bpersona 3 reload\b",
     ),
     "ff i vi pixel remasters": (
-        r"\bfinal fantasy(?:\s+(?:i|ii|iii|iv|v|vi|1|2|3|4|5|6))?(?:\s+(?:and|&)\s+(?:ii|2))?(?:\s+pixel remaster)?(?:\s|$)",
-        r"\bff\s*[1-6]\b",
+        r"\bfinal fantasy(?:\s+(?:i|ii|iii|iv|v|vi|1|2|3|4|5|6)(?:\s+vi|\s+6)?)?\s+pixel remasters?\b",
+        r"\bff\s*(?:i\s*vi|[1-6](?:\s*6)?)\s+pixel remasters?\b",
     ),
 }
 
@@ -671,17 +672,12 @@ def match_better_on_pc(filename: str, skip_list: Iterable[str]) -> Optional[str]
         if not norm_entry:
             continue
 
-        # Special handling for FF I-VI Pixel Remasters: match FF I..VI (not VII+)
-        if norm_entry == "ff i vi pixel remasters":
-            if re.search(r"\bfinal fantasy\s+(?:vii|viii|ix|x|xi|xii|xiii|xiv|xv|xvi|7|8|9|10|11|12|13|14|15|16)\b", norm_title):
+        # Exclude distinct handheld spin-offs (GBA Chain of Memories, DS 358/2 Days / Re:coded) from Kingdom Hearts seed
+        if norm_entry == "kingdom hearts":
+            if re.search(r"\b(?:358|re coded|recoded)\b", norm_title):
                 continue
-            if re.search(r"\bfinal fantasy\s+(?:tactics|adventure|legend|mystic|crystal|type|dirge|crisis|dissidia)\b", norm_title):
+            if re.search(r"\bchain of memories\b", norm_title) and not re.search(r"\bre chain of memories\b", norm_title):
                 continue
-            if re.fullmatch(r"final fantasy", norm_title) or re.search(
-                r"\bfinal fantasy\s+(?:i|ii|iii|iv|v|vi|1|2|3|4|5|6)\b", norm_title
-            ) or re.search(r"\bff\s*[1-6]\b", norm_title):
-                return entry
-            continue
 
         aliases = _SEED_ALIAS_PATTERNS.get(norm_entry)
         if aliases:

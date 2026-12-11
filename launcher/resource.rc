@@ -6,8 +6,8 @@ IDI_APPICON ICON "../assets/GameVaultScout.ico"
 1 24 "GameVaultScout.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     2,2,0,0
-PRODUCTVERSION  2,2,0,0
+FILEVERSION     2,3,0,0
+PRODUCTVERSION  2,3,0,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -20,12 +20,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "GameVault Scout"
             VALUE "FileDescription",  "GameVault Scout - Universal Game Scraper, Downloader & Security Auditor"
-            VALUE "FileVersion",      "2.2.0"
+            VALUE "FileVersion",      "2.3.0"
             VALUE "InternalName",     "GameVaultScout"
             VALUE "LegalCopyright",   "MIT License"
             VALUE "OriginalFilename", "GameVaultScout.exe"
             VALUE "ProductName",      "GameVault Scout"
-            VALUE "ProductVersion",   "2.2.0"
+            VALUE "ProductVersion",   "2.3.0"
         END
     END
     BLOCK "VarFileInfo"

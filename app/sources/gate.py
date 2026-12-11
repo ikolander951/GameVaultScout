@@ -643,12 +643,16 @@ class GatedSession:
         *,
         site_profiles: Optional[SiteProfileManager] = None,
         controller: Optional[AdaptiveHostController] = None,
-        robots_cache: Optional[RobotsPolicyCache] = None,
+        robots_cache: Optional[_LegalRobotsPolicyCache] = None,
         timeout: int = 30,
         status_cb: Optional[Callable[[str], None]] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         http_get_fn: Optional[Callable[..., object]] = None,
     ) -> None:
+        if robots_cache is not None and not isinstance(robots_cache, _LegalRobotsPolicyCache):
+            raise TypeError(
+                "GatedSession requires _LegalRobotsPolicyCache (or None); plain RobotsPolicyCache is not permitted."
+            )
         self.gate = gate
         self.site_profiles = site_profiles
         self.controller = controller or AdaptiveHostController()
@@ -656,7 +660,7 @@ class GatedSession:
         self.status_cb = status_cb
         self._sleep = sleep_fn
         self._http_get_fn = http_get_fn
-        self.robots_cache = robots_cache or _LegalRobotsPolicyCache(
+        self.robots_cache: _LegalRobotsPolicyCache = robots_cache or _LegalRobotsPolicyCache(
             gate=self.gate,
             raw_get_fn=self._raw_get,
         )
@@ -747,21 +751,13 @@ class GatedSession:
         )
 
     def _check_robots_forced(self, url: str, source_id: str, profile: SiteProfile, host: str) -> Optional[float]:
-        # Force respect_robots_txt=True even if a caller passed a standard RobotsPolicyCache
+        # Force respect_robots_txt=True and route exclusively through gated _LegalRobotsPolicyCache
         enforced = SiteProfile(**{**profile.__dict__, "respect_robots_txt": True, "cookies": "", "headers": {}})
-        if isinstance(self.robots_cache, _LegalRobotsPolicyCache):
-            allowed, robots_delay_s, reason = self.robots_cache.check_url_for_source(url, source_id, enforced)
-            if not allowed:
-                detail = f" ({reason})" if reason else ""
-                raise RobotsDisallowedError(
-                    f"Blocked by {host}/robots.txt for {LEGAL_SOURCES_USER_AGENT}{detail}. "
-                    "robots.txt enforcement cannot be disabled for legal sources."
-                )
-            return robots_delay_s
-        allowed, robots_delay_s = self.robots_cache.check_url(url, enforced)
+        allowed, robots_delay_s, reason = self.robots_cache.check_url_for_source(url, source_id, enforced)
         if not allowed:
+            detail = f" ({reason})" if reason else ""
             raise RobotsDisallowedError(
-                f"Blocked by {host}/robots.txt for {LEGAL_SOURCES_USER_AGENT}. "
+                f"Blocked by {host}/robots.txt for {LEGAL_SOURCES_USER_AGENT}{detail}. "
                 "robots.txt enforcement cannot be disabled for legal sources."
             )
         return robots_delay_s

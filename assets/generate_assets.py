@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 ASSETS_DIR = Path(__file__).resolve().parent
+
+
+def _load_app_version() -> str:
+    app_paths = ASSETS_DIR.parent / "app" / "app_paths.py"
+    match = re.search(r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']', app_paths.read_text(encoding="utf-8"), flags=re.MULTILINE)
+    return match.group(1).strip() if match else "2.3.0"
 SVG_PATH = ASSETS_DIR / "GameVaultScout.svg"
 ICON_SIZES = [16, 24, 32, 48, 64, 128, 256]
 
@@ -91,7 +98,7 @@ def build_nsis_bitmaps(rendered: dict[int, Image.Image]) -> None:
     tb = draw.textbbox((0, 0), title, font=title_font)
     draw.text(((w - (tb[2] - tb[0])) // 2, 176), title, fill=(237, 242, 247), font=title_font)
 
-    sub1 = "v2.1.0  Win64"
+    sub1 = f"v{_load_app_version()}  Win64"
     s1b = draw.textbbox((0, 0), sub1, font=sub_font)
     draw.text(((w - (s1b[2] - s1b[0])) // 2, 200), sub1, fill=(76, 148, 255), font=sub_font)
 

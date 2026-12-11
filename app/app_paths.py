@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 
 APP_NAME = "GameVault Scout"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 APP_USER_MODEL_ID = "GameVault.Scout.2"
 GITHUB_REPO = "ikolander951/GameVaultScout"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"

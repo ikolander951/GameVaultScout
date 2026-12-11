@@ -56,20 +56,32 @@ class SkipListAndNonGameTests(unittest.TestCase):
         should_match = [
             "Final Fantasy X (USA).iso",
             "Final Fantasy X-2 (USA).iso",
+            "Kingdom Hearts (USA).iso",
             "Kingdom Hearts II (USA).chd",
+            "Kingdom Hearts Re-Chain of Memories (USA).iso",
             "Okami (USA).iso",
             "Ōkami (Europe) (En,Fr,De).iso",
             "Disgaea - Hour of Darkness (USA).iso",
-            "Shin Megami Tensei - Nocturne (USA).chd",
-            "Persona 3 FES (USA).chd",
-            "Persona 3 Portable (USA).cso",
-            "Final Fantasy VI (USA).sfc",
-            "Final Fantasy I & II - Dawn of Souls (USA).gba",
+            "Shin Megami Tensei III - Nocturne HD Remaster (USA).nsp",
+            "Persona 3 Reload (USA).nsp",
+            "Final Fantasy VI Pixel Remaster (USA).nsp",
+            "Final Fantasy I-VI Pixel Remaster (USA).nsp",
         ]
         for name in should_match:
             self.assertIsNotNone(ls.match_better_on_pc(name, seeds), f"Expected Better-on-PC match for {name}")
 
+        # Tightened aliases must NOT over-match distinct classic/handheld originals
         should_not_match = [
+            "Final Fantasy III (USA).sfc",
+            "Final Fantasy VI (USA).sfc",
+            "Final Fantasy IV Advance (USA).gba",
+            "Final Fantasy I & II - Dawn of Souls (USA).gba",
+            "Persona 3 FES (USA).chd",
+            "Persona 3 Portable (USA).cso",
+            "Shin Megami Tensei - Nocturne (USA).chd",
+            "Kingdom Hearts - Chain of Memories (USA).gba",
+            "Kingdom Hearts 358-2 Days (USA).nds",
+            "Okamiden (USA).nds",
             "Final Fantasy VII (USA) (Disc 1).chd",
             "Final Fantasy IX (USA) (Disc 1).chd",
             "Final Fantasy Tactics (USA).chd",
@@ -132,7 +144,7 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
             (ps1_stage / "Final Fantasy VII (USA) (Disc 2).chd").write_bytes(b"ff7-d2")
             (ps1_stage / "Final Fantasy VII (USA) (Disc 1).chd").write_bytes(b"ff7-d1")
             (ps1_stage / "Final Fantasy VII (USA) (Disc 3).chd").write_bytes(b"ff7-d3")
-            (ps1_stage / "Persona 3 FES (USA).chd").write_bytes(b"p3fes")
+            (ps1_stage / "Final Fantasy X (USA).chd").write_bytes(b"ffx")
             (ps1_stage / "Official PlayStation Magazine Coverdisc 04 (USA).chd").write_bytes(b"opm4")
 
             plan = ls.build_sort_plan(ps1_stage, roms, "ps1", audit_passed=True)
@@ -188,7 +200,7 @@ class SortPlanM3UConflictAndManifestUndoTests(unittest.TestCase):
                 ],
             )
             # Better-on-PC stayed in staging (not moved!)
-            self.assertTrue((ps1_stage / "Persona 3 FES (USA).chd").is_file())
+            self.assertTrue((ps1_stage / "Final Fantasy X (USA).chd").is_file())
             # Non-game sent to Recycle Bin (not hard-deleted, tracked by fake_recycle)
             self.assertEqual(len(recycled), 1)
             self.assertEqual(recycled[0].name, "Official PlayStation Magazine Coverdisc 04 (USA).chd")

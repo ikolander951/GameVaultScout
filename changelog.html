@@ -72,6 +72,24 @@
     <div class="subtitle">Universal Game Scraper, Quarantine Downloader &amp; Security Auditor</div>
     <div class="timeline">
       <div class="entry">
+        <div><span class="ver">v2.3.0</span><span class="date">2026-12-11</span></div>
+        <ul>
+          <li>Added the <strong>Allowlisted Legal-Source Downloader</strong> (<code>#6</code>) with build-time SHA-256-locked <code>app/data/sources.yaml</code>, strict <code>AllowlistGate</code>, fail-closed <code>robots.txt</code>, and <code>ConfigurableSource</code> support for Internet Archive (license-checked), PDRoms (homebrew), and itch.io (discovery-only with local Import + provenance).</li>
+          <li>Hardened <code>GatedSession</code> to reject non-<code>_LegalRobotsPolicyCache</code> instances so legal-source <code>robots.txt</code> fetches always pass through the allowlist gate.</li>
+          <li>Tightened the "Better on PC" skip-list seed aliases (<code>#4</code>) so distinct classic/handheld originals (SNES FF III/VI, GBA FF IV Advance, PS2 Persona 3 FES, PS2 SMT Nocturne, GBA Chain of Memories, Okamiden) are no longer over-matched.</li>
+          <li>Updated <code>assets/generate_assets.py</code> to derive the NSIS installer sidebar version banner dynamically from <code>app/app_paths.py</code>.</li>
+        </ul>
+      </div>
+      <div class="entry">
+        <div><span class="ver">v2.2.0</span><span class="date">2026-12-09</span></div>
+        <ul>
+          <li>Added GitHub Releases <strong>Auto-Updater</strong> requiring verified SHA-256 digests on every release asset (<code>#1</code>, <code>#2</code>) and producing both <code>Setup.exe</code> and <code>Portable-win64.zip</code> builds.</li>
+          <li>Added <strong>Per-Site Crawl Settings &amp; Adaptive Backoff</strong> (<code>#3</code>) with <code>Settings &rarr; Sites</code>, DPAPI-encrypted cookies, <code>Retry-After</code> handling, <code>robots.txt</code> toggle, honest <code>GameVaultScout/&lt;version&gt;</code> User-Agent, and fast-fail for restricted Internet Archive items.</li>
+          <li>Added <strong>Verified ROM Library Sorter</strong> (<code>#4</code>) with dry-run preview, No-Intro/Redump tag subfolders, ES-DE <code>&lt;Title&gt;.m3u\</code> directory-as-file multi-disc playlists (one launch file per disc, atomic CUE+BIN handling, never for <code>3do</code>), <code>media</code> junction protection, Recycle Bin-only deletes, manifest CSV, and SHA-256-verified Undo.</li>
+          <li>Added <strong>BIOS Checker</strong> (<code>#5</code>) with verified EmuDeck/Libretro MD5 catalog, local file/ZIP installer with pre-copy MD5 verification and <code>.bak-YYYYMMDD-HHMMSS</code> backups, and text/CSV missing-list export.</li>
+        </ul>
+      </div>
+      <div class="entry">
         <div><span class="ver">v2.1.0</span><span class="date">2026-12-04</span></div>
         <ul>
           <li>Redesigned Windows 11 desktop UI &amp; UX with a left navigation rail (<code>NavRail</code>), pure <code>QPainterPath</code> HiDPI vector icons, <code>AppProxyStyle</code> crisp checkboxes/dropdowns, and rounded pill status badges.</li>

@@ -101,8 +101,11 @@ class FakeAuditor:
         return rep
 
 
-def _allow_all_robots() -> sp.RobotsPolicyCache:
-    return sp.RobotsPolicyCache(fetcher=lambda _url, _t: "User-agent: *\nAllow: /\n")
+def _allow_all_robots() -> gate_mod._LegalRobotsPolicyCache:
+    return gate_mod._LegalRobotsPolicyCache(
+        gate=AllowlistGate(load_registry()),
+        raw_get_fn=lambda url, **_: FakeHTTPResponse(200, text="User-agent: *\nAllow: /\n", url=url),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1273,12 +1276,23 @@ class ForcedRobotsAndRateTests(unittest.TestCase):
                 respect_robots_txt=False,
             )
         )
-        robots = sp.RobotsPolicyCache(fetcher=lambda _u, _t: "User-agent: *\nDisallow: /control/\n")
+        robots = gate_mod._LegalRobotsPolicyCache(
+            gate=self.gate,
+            raw_get_fn=lambda url, **_: FakeHTTPResponse(200, text="User-agent: *\nDisallow: /control/\n", url=url),
+        )
         sent_headers: list[dict[str, str]] = []
 
         def fake_get(url, headers, timeout, stream, allow_redirects):
             sent_headers.append(dict(headers))
             return FakeHTTPResponse(200, text="{}", url=url)
+
+        # Plain RobotsPolicyCache must be rejected by GatedSession
+        with self.assertRaises(TypeError):
+            GatedSession(
+                self.gate,
+                robots_cache=sp.RobotsPolicyCache(fetcher=lambda _u, _t: "User-agent: *\nAllow: /\n"),  # type: ignore[arg-type]
+                http_get_fn=fake_get,
+            )
 
         session = GatedSession(
             self.gate,

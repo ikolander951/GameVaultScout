@@ -12,7 +12,7 @@ SetCompressorDictSize 64
   !define CERT_CER "../signing/GameVaultScout-CodeSign.cer"
 !endif
 !ifndef APP_VERSION
-  !define APP_VERSION "2.2.0"
+  !define APP_VERSION "2.3.0"
 !endif
 !ifndef APP_VERSION_QUAD
   !define APP_VERSION_QUAD "${APP_VERSION}.0"
