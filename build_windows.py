@@ -351,6 +351,8 @@ def step_stage_bundle(exe_path: Path) -> None:
         "icon_64.png",
         "chevron_down_dark.png",
         "chevron_down_light.png",
+        "chevron_up_dark.png",
+        "chevron_up_light.png",
     ):
         shutil.copy2(ASSETS_DIR / asset_name, assets_dest / asset_name)
 

@@ -16,6 +16,7 @@ from typing import Any, Callable, Mapping, Optional
 
 from app_paths import get_data_dir
 from downloader import safe_filename, try_extract_archive
+from library_sorter import PROVENANCE_FILENAME
 from security_audit import AuditReport, GameSecurityAuditor
 
 from .configurable import ConfigurableSource, DownloadableFile, SourceItem
@@ -124,7 +125,7 @@ def _write_provenance_json(
     checksums: Mapping[str, str],
     extra: Optional[Mapping[str, Any]] = None,
 ) -> Path:
-    prov_path = stage_dir / "source.json"
+    prov_path = stage_dir / PROVENANCE_FILENAME
     record: dict[str, Any] = {
         "source_id": source_id,
         "item_id": item_id,

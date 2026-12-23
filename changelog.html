@@ -78,6 +78,10 @@
           <li>Hardened <code>GatedSession</code> to reject non-<code>_LegalRobotsPolicyCache</code> instances so legal-source <code>robots.txt</code> fetches always pass through the allowlist gate.</li>
           <li>Tightened the "Better on PC" skip-list seed aliases (<code>#4</code>) so distinct classic/handheld originals (SNES FF III/VI, GBA FF IV Advance, PS2 Persona 3 FES, PS2 SMT Nocturne, GBA Chain of Memories, Okamiden) are no longer over-matched.</li>
           <li>Updated <code>assets/generate_assets.py</code> to derive the NSIS installer sidebar version banner dynamically from <code>app/app_paths.py</code>.</li>
+          <li>Sorting and Undo now check and move files in the background, so the window no longer freezes on large disc images. Closing the preview cancels a check in progress; it cannot be closed while files are moving.</li>
+          <li>Sorting refuses a file that changed after its preview was built, and leaves the downloader's own <code>source.json</code> out of the ROM folder.</li>
+          <li>Fixed blank download progress on files over 2 GB.</li>
+          <li>Fixed cut-off help text on empty pages, unreadable action dropdowns in the sort preview, dark BIOS status cells in the light theme, and invisible icons on disabled buttons.</li>
         </ul>
       </div>
       <div class="entry">

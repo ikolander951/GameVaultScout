@@ -166,6 +166,8 @@ def apply_windows_chrome(hwnd: int, palette: ThemePalette) -> None:
 def build_stylesheet(p: ThemePalette) -> str:
     chevron_file = get_assets_dir() / ("chevron_down_dark.png" if p.is_dark else "chevron_down_light.png")
     chevron_css = f'image: url("{chevron_file.resolve().as_posix()}");' if chevron_file.exists() else ""
+    chevron_up_file = chevron_file.with_name(chevron_file.name.replace("_down_", "_up_"))
+    chevron_up_css = f'image: url("{chevron_up_file.resolve().as_posix()}");' if chevron_up_file.exists() else ""
     return f"""
 QMainWindow, QDialog {{
     background-color: {p.bg_base};
@@ -408,6 +410,17 @@ QLineEdit, QComboBox, QPlainTextEdit, QSpinBox {{
     selection-background-color: {p.accent};
     selection-color: #ffffff;
 }}
+
+QSpinBox::up-button, QSpinBox::down-button {{
+    subcontrol-origin: border;
+    width: 20px;
+    border: none;
+    background: transparent;
+}}
+QSpinBox::up-button {{ subcontrol-position: top right; }}
+QSpinBox::down-button {{ subcontrol-position: bottom right; }}
+QSpinBox::up-arrow {{ width: 10px; height: 10px; {chevron_up_css} }}
+QSpinBox::down-arrow {{ width: 10px; height: 10px; {chevron_css} }}
 
 QLineEdit:hover, QComboBox:hover, QPlainTextEdit:hover, QSpinBox:hover {{
     border-color: {p.border_strong};

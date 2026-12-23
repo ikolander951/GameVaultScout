@@ -83,7 +83,7 @@ class DownloadAndAuditWorker(QThread):
 
     status_changed = Signal(str)
     crawl_status_changed = Signal(str)
-    progress_changed = Signal(int, int)  # downloaded_bytes, total_bytes
+    progress_changed = Signal("qlonglong", "qlonglong")  # downloaded_bytes, total_bytes (int is 32-bit)
     audit_ready = Signal(object)         # AuditReport
     failed = Signal(str)
 

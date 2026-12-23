@@ -14,6 +14,7 @@ try:
 except ImportError:
     import requests
 
+from library_sorter import compute_target_fingerprints
 from system_profiles import ARCHIVE_EXTENSIONS, SystemProfile, get_profile
 
 
@@ -57,6 +58,8 @@ class AuditReport:
     junk_files: list[Path] = field(default_factory=list)
     total_files: int = 0
     total_bytes: int = 0
+    # Resolved path -> SHA-256 of every audited file; filled in only when the verdict is PASS
+    fingerprints: dict[str, str] = field(default_factory=dict)
 
     def add(self, severity: str, category: str, message: str, file_path: str = "") -> None:
         self.findings.append(AuditFinding(severity, category, message, file_path))
@@ -126,6 +129,10 @@ class GameSecurityAuditor:
             self._run_virustotal_hashes(files, report, log_cb)
 
         report.finalize()
+        if report.verdict == "PASS":
+            if log_cb:
+                log_cb("Recording SHA-256 of audited files...")
+            report.fingerprints = compute_target_fingerprints(target)
         return report
 
     # ------------------------------------------------------------------
