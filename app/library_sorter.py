@@ -7,16 +7,19 @@ import os
 import re
 import secrets
 import shutil
+import threading
 import unicodedata
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 from system_profiles import ALL_GAME_EXTENSIONS, SYSTEM_PROFILES, detect_system_from_text
 
 DEFAULT_ROM_ROOT = r"C:\Emulation\roms"
 DEFAULT_MANIFEST_DIR = r"C:\Emulation\tools"
+PROVENANCE_FILENAME = "source.json"
 MANIFEST_FILENAME_PREFIX = "gamevault-sort-manifest-"
 MANIFEST_COLUMNS = ("timestamp", "action", "source", "destination", "sha256")
 
@@ -67,6 +70,10 @@ class MediaJunctionProtectedError(RuntimeError):
 
 class AuditNotVerifiedError(RuntimeError):
     """Raised when attempting to sort files that did not pass the security audit."""
+
+
+class SortCancelled(Exception):
+    """Raised from a `watch_hashing` callback to stop a job that has not changed anything on disk."""
 
 
 # ---------------------------------------------------------------------------
@@ -124,11 +131,28 @@ def send_to_recycle_bin(path: Path) -> None:
 # Hashing & Safety Helpers
 # ---------------------------------------------------------------------------
 
+_hash_watch = threading.local()
+
+
+@contextmanager
+def watch_hashing(callback: Callable[[int], None]) -> Iterator[None]:
+    """Call `callback(bytes_read)` for every block `sha256_file` reads on this thread."""
+    previous = getattr(_hash_watch, "callback", None)
+    _hash_watch.callback = callback
+    try:
+        yield
+    finally:
+        _hash_watch.callback = previous
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
+    callback = getattr(_hash_watch, "callback", None)
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
+            if callback is not None:
+                callback(len(chunk))
     return h.hexdigest().lower()
 
 
@@ -1048,7 +1072,10 @@ def build_sort_plan(
         raise ValueError(f"Invalid system folder name: {norm_sys}")
 
     rom_root = Path(rom_root)
-    files = _collect_candidate_files(Path(target))
+    # The app's own download record belongs with the staged download, not in the ROM folder
+    provenance = Path(target) / PROVENANCE_FILENAME
+    files = [fp for fp in _collect_candidate_files(Path(target)) if fp != provenance]
+    audited = verified_fingerprints or {}
     plan = SortPlan(rom_root=rom_root, system_id=norm_sys)
 
     # First pass: classify each file, link descriptor+track units, and group potential multi-disc sets
@@ -1178,6 +1205,7 @@ def build_sort_plan(
                     system_id=norm_sys,
                     flagged=True,
                     flag_reason=f"Better on PC: {bpc_match}",
+                    sha256=audited.get(str(fp.resolve()), ""),
                     user_choice="skip",
                 )
             )
@@ -1194,6 +1222,7 @@ def build_sort_plan(
                     system_id=norm_sys,
                     flagged=True,
                     flag_reason=f"Non-game: {non_game_cat}",
+                    sha256=audited.get(str(fp.resolve()), ""),
                     user_choice="skip",
                 )
             )
@@ -1313,6 +1342,7 @@ def execute_sort_plan(
     manifest_dir: Path = Path(DEFAULT_MANIFEST_DIR),
     recycle_fn: Callable[[Path], None] = send_to_recycle_bin,
     now: Optional[datetime] = None,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> SortExecutionResult:
     """Execute a reviewed SortPlan, logging every move/m3u/recycle to the manifest CSV."""
     dt = now or datetime.now(timezone.utc)
@@ -1320,7 +1350,10 @@ def execute_sort_plan(
     manifest_path = get_manifest_path(Path(manifest_dir), now=dt)
     result = SortExecutionResult(manifest_path=manifest_path, batch_timestamp=batch_ts)
 
-    for item in plan.items:
+    for index, item in enumerate(plan.items):
+        if progress_cb is not None:
+            shown = item.destination if item.action == "create_m3u" and item.destination else item.source
+            progress_cb(index, len(plan.items), shown.name)
         choice = (item.user_choice or "").strip().lower()
 
         # Respect user's explicit per-row override (skip / recycle / sort)
@@ -1393,6 +1426,8 @@ def execute_sort_plan(
             # Re-verify conflict right before moving so we never overwrite even if disk state changed
             final_dest, resolved_action, src_sha, _ = _resolve_conflict_destination(item.source, item.destination)
             assert_not_media_path(plan.rom_root, plan.system_id, final_dest)
+            if item.sha256 and src_sha != item.sha256:
+                raise AuditNotVerifiedError("file changed after the preview was built. Please re-audit.")
             if resolved_action == "skip_duplicate":
                 result.skipped += 1
                 continue
@@ -1427,6 +1462,7 @@ def undo_last_sort(
     manifest_dir: Path = Path(DEFAULT_MANIFEST_DIR),
     manifest_path: Optional[Path] = None,
     recycle_fn: Callable[[Path], None] = send_to_recycle_bin,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> UndoResult:
     """Replay the most recent non-undone sort batch in the manifest CSV in reverse order."""
     target_manifest = Path(manifest_path) if manifest_path is not None else find_latest_manifest(Path(manifest_dir))
@@ -1473,7 +1509,9 @@ def undo_last_sort(
 
     m3u_dirs_to_prune: set[Path] = set()
 
-    for row in reversed(batch_rows):
+    for index, row in enumerate(reversed(batch_rows)):
+        if progress_cb is not None:
+            progress_cb(index, len(batch_rows), Path(row.get("destination") or row.get("source") or "").name)
         act = row.get("action", "")
         src = Path(row["source"]) if row.get("source") else None
         dst = Path(row["destination"]) if row.get("destination") else None

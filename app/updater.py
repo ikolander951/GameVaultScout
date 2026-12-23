@@ -344,7 +344,7 @@ class UpdateCheckWorker(QThread):
 
 
 class UpdateDownloadWorker(QThread):
-    progress = Signal(int, int, str)       # (downloaded_bytes, total_bytes, status)
+    progress = Signal("qlonglong", "qlonglong", str)  # (downloaded_bytes, total_bytes, status)
     finished_download = Signal(str, str)   # (file_path, sha256)
     failed = Signal(str)
 

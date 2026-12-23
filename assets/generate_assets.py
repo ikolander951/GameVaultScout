@@ -128,7 +128,7 @@ def build_nsis_bitmaps(rendered: dict[int, Image.Image]) -> None:
 
 
 def build_ui_chevrons() -> None:
-    """Render crisp 24x24 antialiased chevron-down PNGs for QComboBox QSS."""
+    """Render crisp 24x24 antialiased chevron PNGs for QComboBox (down) and QSpinBox (up and down) QSS."""
     for name, rgba in (
         ("chevron_down_dark.png", (148, 163, 184, 255)),
         ("chevron_down_light.png", (71, 85, 105, 255)),
@@ -138,6 +138,8 @@ def build_ui_chevrons() -> None:
         d.line([(6, 9), (12, 15), (18, 9)], fill=rgba, width=3, joint="curve")
         small = img.resize((12, 12), Image.Resampling.LANCZOS)
         small.save(ASSETS_DIR / name, format="PNG")
+        up = small.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        up.save(ASSETS_DIR / name.replace("_down_", "_up_"), format="PNG")
 
 
 def main() -> None:

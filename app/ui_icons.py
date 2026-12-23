@@ -291,5 +291,11 @@ def get_pixmap(name: str, color: str, size: int = 18) -> QPixmap:
     return pm
 
 
+DISABLED_ICON_COLOR = "#8a94a3"  # readable on both the dark and light themes
+
+
 def get_icon(name: str, color: str, size: int = 18) -> QIcon:
-    return QIcon(get_pixmap(name, color, size))
+    icon = QIcon(get_pixmap(name, color, size))
+    # Qt's own disabled variant of a white icon is invisible on a light button
+    icon.addPixmap(get_pixmap(name, DISABLED_ICON_COLOR, size), QIcon.Disabled)
+    return icon

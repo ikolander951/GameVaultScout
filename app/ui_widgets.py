@@ -598,8 +598,13 @@ class EmptyStateWidget(QFrame):
         desc_lbl.setObjectName("mutedLabel")
         desc_lbl.setAlignment(Qt.AlignCenter)
         desc_lbl.setWordWrap(True)
-        desc_lbl.setMaximumWidth(480)
-        outer.addWidget(desc_lbl, 0, Qt.AlignCenter)
+        desc_lbl.setFixedWidth(480)
+        # An alignment flag makes the layout ignore height-for-width and clip wrapped text, so centre with stretches.
+        desc_row = QHBoxLayout()
+        desc_row.addStretch(1)
+        desc_row.addWidget(desc_lbl)
+        desc_row.addStretch(1)
+        outer.addLayout(desc_row)
 
         self.actions_row = QHBoxLayout()
         self.actions_row.setSpacing(10)

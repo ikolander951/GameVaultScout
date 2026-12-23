@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import PySide6
 from PySide6.QtCore import QPoint, QSize, Qt, QThread, QTimer, QUrl, Signal
@@ -85,6 +85,7 @@ from bios_checker import (
     scan_bios_directory,
 )
 from downloader import DownloadAndAuditWorker, StandaloneAuditWorker, find_7z_executable
+from library_tasks import LibraryTaskDialog, LibraryTaskWorker
 from library_sorter import (
     DEFAULT_BETTER_ON_PC_TITLES,
     DEFAULT_MANIFEST_DIR,
@@ -92,8 +93,8 @@ from library_sorter import (
     SORTABLE_SYSTEMS,
     SortExecutionResult,
     SortPlan,
+    UndoResult,
     build_sort_plan,
-    compute_target_fingerprints,
     detect_system_for_path,
     execute_sort_plan,
     send_to_recycle_bin,
@@ -309,7 +310,7 @@ class LegalSourceResolveWorker(QThread):
 
 
 class LegalQueueWorker(QThread):
-    entry_progress = Signal(str, int, int)
+    entry_progress = Signal(str, "qlonglong", "qlonglong")
     entry_status = Signal(str, str)
     queue_changed = Signal()
     audit_ready = Signal(str, object)
@@ -809,6 +810,8 @@ class SortPreviewDialog(QDialog):
         self.plan: Optional[SortPlan] = None
         self.exec_result: Optional[SortExecutionResult] = None
         self._row_combos: list[tuple[int, QComboBox]] = []
+        self._worker: Optional[LibraryTaskWorker] = None
+        self._applying = False
 
         self.setWindowTitle(f"Sort into Library (Dry-Run Preview) — {self.target.name}")
         self.setMinimumSize(860, 520)
@@ -857,15 +860,21 @@ class SortPreviewDialog(QDialog):
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        # ResizeToContents ignores cell widgets, which squeezed the action dropdowns until their text vanished
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Fixed)
         self.table.setColumnWidth(0, 210)
+        self.table.setColumnWidth(3, 215)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(36)
+        self.table.verticalHeader().setDefaultSectionSize(50)
         root.addWidget(self.table, 1)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setVisible(False)
+        root.addWidget(self.progress_bar)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
@@ -886,21 +895,72 @@ class SortPreviewDialog(QDialog):
     def _rebuild_plan(self) -> None:
         sys_id = str(self.sys_combo.currentData() or "")
         self._row_combos.clear()
-        try:
-            self.plan = build_sort_plan(
-                target=self.target,
-                rom_root=self.rom_root,
-                system_id=sys_id,
-                better_on_pc_list=self.better_on_pc_list,
-                audit_passed=True,
-                verified_fingerprints=self.verified_fingerprints,
-            )
-        except Exception as exc:
-            self.plan = None
-            self.table.setRowCount(0)
-            self.summary_lbl.setText(f"Plan error: {exc}")
-            self.apply_btn.setEnabled(False)
+        self.plan = None
+        self.table.setRowCount(0)
+        self.summary_lbl.setText("Checking files...")
+        self._start_worker(
+            LibraryTaskWorker(
+                lambda _progress: build_sort_plan(
+                    target=self.target,
+                    rom_root=self.rom_root,
+                    system_id=sys_id,
+                    better_on_pc_list=self.better_on_pc_list,
+                    audit_passed=True,
+                    verified_fingerprints=self.verified_fingerprints,
+                ),
+                cancellable=True,
+            ),
+            self._on_plan_finished,
+        )
+
+    def _start_worker(self, worker: LibraryTaskWorker, on_finished: Callable[[LibraryTaskWorker], None]) -> None:
+        self._worker = worker
+        self.sys_combo.setEnabled(False)
+        self.table.setEnabled(False)
+        self.apply_btn.setEnabled(False)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(True)
+        worker.items_changed.connect(self._on_items_progress)
+        worker.hashed_changed.connect(self._on_hashed_progress)
+        worker.finished.connect(lambda: self._on_worker_finished(worker, on_finished))
+        worker.start()
+
+    def _on_worker_finished(
+        self, worker: LibraryTaskWorker, on_finished: Callable[[LibraryTaskWorker], None]
+    ) -> None:
+        worker.wait()
+        if worker is not self._worker:
             return
+        self._worker = None
+        self.sys_combo.setEnabled(True)
+        self.table.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        on_finished(worker)
+
+    def _on_items_progress(self, done: int, total: int, name: str) -> None:
+        self.progress_bar.setRange(0, max(1, total))
+        self.progress_bar.setValue(done)
+        self.summary_lbl.setText(f"File {min(done + 1, total)} of {total}: {name}")
+
+    def _on_hashed_progress(self, hashed: int) -> None:
+        if not self._applying:
+            self.summary_lbl.setText(f"Checking files... {_format_bytes(hashed)} read")
+
+    def reject(self) -> None:
+        # While files are moving the dialog stays open; a plan still being built is simply cancelled.
+        if self._applying:
+            return
+        worker, self._worker = self._worker, None
+        if worker is not None:
+            worker.cancel()
+            worker.wait()
+        super().reject()
+
+    def _on_plan_finished(self, worker: LibraryTaskWorker) -> None:
+        if not isinstance(worker.result, SortPlan):
+            self.summary_lbl.setText(f"Plan error: {worker.error}")
+            return
+        self.plan = worker.result
 
         items = self.plan.items
         self.table.setRowCount(len(items))
@@ -970,7 +1030,26 @@ class SortPreviewDialog(QDialog):
     def _apply_sort(self) -> None:
         if not self.plan:
             return
-        self.exec_result = execute_sort_plan(self.plan, manifest_dir=self.manifest_dir)
+        plan = self.plan
+        self._applying = True
+        self.cancel_btn.setEnabled(False)
+        self.summary_lbl.setText("Sorting...")
+        self._start_worker(
+            LibraryTaskWorker(
+                lambda progress: execute_sort_plan(plan, manifest_dir=self.manifest_dir, progress_cb=progress)
+            ),
+            self._on_apply_finished,
+        )
+
+    def _on_apply_finished(self, worker: LibraryTaskWorker) -> None:
+        self._applying = False
+        self.cancel_btn.setEnabled(True)
+        if not isinstance(worker.result, SortExecutionResult):
+            # Some files may already have moved, so this plan is stale: rebuild it from disk.
+            QMessageBox.warning(self, "Sort Failed", worker.error)
+            self._rebuild_plan()
+            return
+        self.exec_result = worker.result
         self.accept()
 
 
@@ -1041,6 +1120,7 @@ class GameVaultScoutWindow(QMainWindow):
         self._latest_update_info: Optional[UpdateInfo] = None
         self._verified_audit_records: dict[str, tuple[str, dict[str, str]]] = {}
         self._last_bios_report: Optional[BiosScanReport] = None
+        self._library_task_active = False
         self.tray_icon: Optional[QSystemTrayIcon] = None
 
         self._quarantine_entries: list[VaultEntry] = []
@@ -1137,6 +1217,12 @@ class GameVaultScoutWindow(QMainWindow):
         event.ignore()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        # Reachable from the tray's Quit while a sort or undo dialog is open.
+        if self._library_task_active:
+            self.toast.show_toast("Finish or close the sort window before exiting", tone="warning")
+            event.ignore()
+            return
+
         if self.dl_worker and self.dl_worker.isRunning():
             ans = QMessageBox.question(
                 self,
@@ -1253,7 +1339,8 @@ class GameVaultScoutWindow(QMainWindow):
         self.vault_open_btn.setIcon(get_icon("external_link", p.text_primary, 15))
         self.vault_delete_btn.setIcon(get_icon("trash", "#ffffff", 15))
 
-        # BIOS Checker icons
+        # BIOS Checker icons & delegate
+        self.bios_badge_delegate.set_palette(p)
         self.bios_scan_btn.setIcon(get_icon("refresh", "#ffffff", 15))
         self.bios_install_btn.setIcon(get_icon("download", "#ffffff", 15))
         self.bios_copy_missing_btn.setIcon(get_icon("copy", p.text_primary, 14))
@@ -3951,12 +4038,10 @@ class GameVaultScoutWindow(QMainWindow):
             f"{report.target_path.name}: {report.structure_matched or report.verdict}",
         )
         if report.verdict == "PASS" and bool(self.config.get("auto_sort_verified", False)):
-            rec = self._verified_audit_records.get(str(report.target_path.resolve()))
-            fps = rec[1] if rec else compute_target_fingerprints(report.target_path)
             self._open_sort_preview(
                 report.target_path,
                 initial_system=report.system_id,
-                verified_fingerprints=fps,
+                verified_fingerprints=report.fingerprints,
             )
 
     def _on_dl_failed(self, err: str) -> None:
@@ -4039,7 +4124,7 @@ class GameVaultScoutWindow(QMainWindow):
         if report.verdict == "PASS":
             self._verified_audit_records[str(report.target_path.resolve())] = (
                 report.system_id,
-                compute_target_fingerprints(report.target_path),
+                report.fingerprints,
             )
         self.audit_path_input.setText(str(report.target_path))
         self.audit_path_input.setCursorPosition(0)
@@ -4356,7 +4441,12 @@ class GameVaultScoutWindow(QMainWindow):
             verified_fingerprints=verified_fingerprints,
             app_icon=self._app_icon,
         )
-        if dlg.exec() == QDialog.Accepted and dlg.exec_result is not None:
+        self._library_task_active = True
+        try:
+            accepted = dlg.exec() == QDialog.Accepted
+        finally:
+            self._library_task_active = False
+        if accepted and dlg.exec_result is not None:
             res = dlg.exec_result
             self._refresh_vault_view(silent=True)
             msg = (
@@ -4378,12 +4468,10 @@ class GameVaultScoutWindow(QMainWindow):
                 "Only files that passed the security audit (verdict PASS) can be sorted into the library.",
             )
             return
-        rec = self._verified_audit_records.get(str(self.last_report.target_path.resolve()))
-        fps = rec[1] if rec else compute_target_fingerprints(self.last_report.target_path)
         self._open_sort_preview(
             self.last_report.target_path,
             initial_system=self.last_report.system_id,
-            verified_fingerprints=fps,
+            verified_fingerprints=self.last_report.fingerprints,
         )
 
     def _sort_selected_vault_item(self) -> None:
@@ -4405,8 +4493,17 @@ class GameVaultScoutWindow(QMainWindow):
 
     def _undo_last_sort(self) -> None:
         manifest_dir = Path(self.manifest_dir_input.text().strip() or DEFAULT_MANIFEST_DIR)
-        res = undo_last_sort(manifest_dir=manifest_dir)
+        worker = LibraryTaskWorker(lambda progress: undo_last_sort(manifest_dir=manifest_dir, progress_cb=progress))
+        self._library_task_active = True
+        try:
+            LibraryTaskDialog(self, "Undo Last Sort", worker).run_task()
+        finally:
+            self._library_task_active = False
         self._refresh_vault_view(silent=True)
+        res = worker.result
+        if not isinstance(res, UndoResult):
+            QMessageBox.warning(self, "Undo Failed", worker.error)
+            return
         if res.errors and res.restored_moves == 0 and res.recycled_m3u == 0 and not res.recycled_notes:
             QMessageBox.information(self, "Undo Last Sort", "\n".join(res.errors))
             return
