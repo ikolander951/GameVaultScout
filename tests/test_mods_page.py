@@ -154,6 +154,16 @@ class ModsPageTests(unittest.TestCase):
         ask.assert_called_once()
         self.assertEqual(self.library.build(self.online).version, "1.0")
 
+    def test_patch_taken_out_of_its_archive_is_not_called_outdated(self) -> None:
+        loose = self.write("mod_v1.1.xdelta", self.v2.read_bytes())
+        self.page.use_patch_file(self.online, loose)
+        self.wait()
+        release = Release("1.1", "mod_v1.1.ups", "https://github.com/x", 10, "sha256", "ab")
+        with mock.patch("mods.library.latest_release", return_value=release):
+            self.page.check_btn.click()
+            self.wait()
+        self.assertEqual(self.said[-1], ("Your mods are up to date", "success"))
+
     def test_check_that_fails_says_so_but_the_weekly_one_stays_quiet(self) -> None:
         self.library.set_patch(self.online, self.v1)
         with mock.patch("mods.library.latest_release", side_effect=FetchError("No connection.")):

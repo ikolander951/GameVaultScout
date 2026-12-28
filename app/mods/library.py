@@ -37,6 +37,9 @@ STATUS_UPDATE_READY = "update_ready"  # the newer patch is already here
 STATUS_UPDATE_AVAILABLE = "update_available"  # a newer patch is on the mod's site
 
 
+_LOCAL = "local:"
+
+
 @dataclass(frozen=True)
 class PatchFile:
     path: str
@@ -201,7 +204,8 @@ class ModLibrary:
         if is_newer(version, have.version):
             return True
         same_version = not is_newer(have.version, version)
-        return bool(same_version and source_hash and have.source_hash and source_hash != have.source_hash)
+        comparable = have.source_hash and not have.source_hash.startswith(_LOCAL)
+        return bool(same_version and source_hash and comparable and source_hash != have.source_hash)
 
     # -- choosing files ----------------------------------------------------
 
@@ -255,10 +259,18 @@ class ModLibrary:
 
     @staticmethod
     def hash_for(mod: Mod, file: Path) -> str:
-        """The kind of checksum the mod's site publishes, so the same file is recognised there later."""
+        """
+        A fingerprint for a file the user picked.
+
+        When it is the file the mod's site offers, this is the checksum the site publishes, so the same file
+        is recognised there later. Anything else (such as a patch taken out of its archive) is marked local,
+        because comparing it with the site's checksum would report an update that doesn't exist.
+        """
         name = "md5" if mod.source_type == SOURCE_GAMEBANANA else "sha256"
         with open(file, "rb") as fh:
-            return hashlib.file_digest(fh, name).hexdigest()
+            digest = hashlib.file_digest(fh, name).hexdigest()
+        from_site = mod.can_download and re.search(mod.source["file_regex"], file.name, re.IGNORECASE)
+        return digest if from_site else _LOCAL + digest
 
     def _patch_dir(self, mod: Mod) -> Path:
         return self.mods_dir / mod.id / "patch"

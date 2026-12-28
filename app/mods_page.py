@@ -563,7 +563,9 @@ class ModsPage(QWidget):
 
         note, tone = "", ""
         if newer:
-            note, tone = f"Version {newer.version} is out ({_size_text(newer.size)}).", "warning"
+            have = patch or self.library.build(mod)
+            news = "has a new file" if have and have.version == newer.version else "is out"
+            note, tone = f"Version {newer.version} {news} ({_size_text(newer.size)}).", "warning"
         if offer and (newer or self.library.build(mod)):
             note = f"{note} {self._save_note(offer)}".strip()
         if not note and patch and mod.can_download and self.library.last_checked(mod):
