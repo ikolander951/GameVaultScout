@@ -477,6 +477,7 @@ def step_prune_and_audit() -> None:
         exe.unlink()
 
     # 2. Remove unused embedded-Python binaries/extensions and repack stdlib zip
+    # (_lzma.pyd stays: xdelta patches can be packed with it)
     for unused_rt in (
         "sqlite3.dll",
         "_sqlite3.pyd",
@@ -487,7 +488,6 @@ def step_prune_and_audit() -> None:
         "python.exe",
         "pythonw.exe",
         "_bz2.pyd",
-        "_lzma.pyd",
         "_multiprocessing.pyd",
         "_zoneinfo.pyd",
     ):
@@ -496,18 +496,22 @@ def step_prune_and_audit() -> None:
             rt_file.unlink()
     _repack_python_stdlib_zip(runtime_dir)
 
+    # PyYAML's C reader is optional and the app never asks for it: PyYAML uses its Python one
+    for yaml_c_reader in (site_packages / "yaml").glob("_yaml*.pyd"):
+        yaml_c_reader.unlink()
+
     # 3. Keep only required PySide6 .pyd modules
     keep_pyside_pyds = {"QtCore.pyd", "QtGui.pyd", "QtWidgets.pyd"}
     for pyd in pyside_dir.glob("*.pyd"):
         if pyd.name not in keep_pyside_pyds:
             pyd.unlink()
 
-    # 4. Filter Qt plugins to only what Qt Widgets + .ico/.png icons need
+    # 4. Filter Qt plugins to only what Qt Widgets, icons and box art need
     plugins_dir = pyside_dir / "plugins"
     allowed_plugin_files = {
         "platforms": {"qwindows.dll", "qoffscreen.dll"},
         "styles": None,  # keep all style plugins
-        "imageformats": {"qico.dll"},
+        "imageformats": {"qico.dll", "qjpeg.dll", "qwebp.dll"},  # box art is often JPEG or WebP
     }
     if plugins_dir.exists():
         for sub in list(plugins_dir.iterdir()):
