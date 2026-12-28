@@ -111,3 +111,82 @@ sources:
     filters:
       require_free: true
       allow_automated_download: false
+
+  # API: https://github.com/gbdev/homebrewhub/blob/main/API.md
+  - id: homebrew_hub
+    name: Homebrew Hub (Game Boy, GBA, NES)
+    enabled: true
+    kind: homebrew_hub
+    hosts:
+      - hh3.gbdev.io
+      - hh.gbdev.io
+    robots: enforce
+    rate:
+      requests_per_second: 1.0
+      max_concurrent_downloads: 1
+    max_file_size_bytes: 67108864
+    index:
+      search_url: 'https://hh3.gbdev.io/api/search'
+      entry_url: 'https://hh3.gbdev.io/api/entry/{id}.json'
+      file_url: 'https://hh3.gbdev.io/api/entry/{id}/{file}'
+      page_url: 'https://hh.gbdev.io/game/{id}'
+      systems:
+        GB: Game Boy
+        GBC: Game Boy Color
+        GBA: Game Boy Advance
+        NES: NES
+    filters: {}
+
+  - id: mamedev_free
+    name: MAMEdev (free arcade games)
+    enabled: true
+    kind: mame_free_roms
+    hosts:
+      - www.mamedev.org
+    robots: enforce
+    rate:
+      requests_per_second: 0.2
+      max_concurrent_downloads: 1
+    max_file_size_bytes: 268435456
+    terms: >-
+      The owners of these arcade games let you download them from mamedev.org for free,
+      for non-commercial use only. You may not sell them, share them or bundle them with
+      anything else.
+    index:
+      list_url: 'https://www.mamedev.org/roms/'
+      file_url: 'https://www.mamedev.org/roms/{id}/{id}.zip'
+    filters: {}
+
+  - id: github_homebrew
+    name: GitHub (GameCube homebrew)
+    enabled: true
+    kind: github_releases
+    hosts:
+      - api.github.com
+      - github.com
+      - release-assets.githubusercontent.com
+      - objects.githubusercontent.com
+    robots: enforce
+    rate:
+      requests_per_second: 1.0
+      max_concurrent_downloads: 1
+    max_file_size_bytes: 1610612736
+    index:
+      page_url: 'https://github.com/{repo}/releases/latest'
+      release_url: 'https://api.github.com/repos/{repo}/releases/latest'
+      asset_url: 'https://api.github.com/repos/{repo}/releases/assets/{asset}'
+      systems:
+        gc: GameCube
+      projects:
+        - repo: Mode8fx/SuDokuL
+          title: SuDokuL
+          system: gc
+          license: MIT
+          file_regex: '.*-gamecube\.zip'
+        - repo: Mode8fx/Trogdor-Reburninated
+          title: 'Trogdor: Reburninated'
+          system: gc
+          license: MIT (code only)
+          file_regex: '.*-gamecube\.zip'
+          review: 'Fan remake: see its page'
+    filters: {}

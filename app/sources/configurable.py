@@ -40,6 +40,8 @@ class SourceItem:
     platforms: tuple[str, ...] = ()
     description: str = ""
     downloadable: bool = True
+    note: str = ""  # why it can only be opened in the browser
+    system_id: str = ""  # the app's own system name, when the source states it
     raw: Mapping[str, Any] = field(default_factory=dict)
 
 
@@ -55,6 +57,8 @@ class DownloadableFile:
     license_url: str = ""
     checksums: Mapping[str, str] = field(default_factory=dict)
     system: str = ""
+    system_id: str = ""
+    headers: Mapping[str, str] = field(default_factory=dict)
 
 
 def eval_jsonpath(data: Any, expr: str) -> list[Any]:
@@ -301,7 +305,7 @@ class ConfigurableSource:
                 or q in it.description.lower()
                 or any(q in p.lower() for p in it.platforms)
             ]
-        return []
+        return self._extra_items(query, system, page)
 
     def browse(self, system: str = "", page: int = 1) -> list[SourceItem]:
         if not self.spec.enabled:
@@ -314,6 +318,17 @@ class ConfigurableSource:
             return self._browse_html_index(system=system, page=page)
         if kind == "feed_discovery_only":
             return self._browse_feeds(feed_filter=system)
+        return self._extra_items("", system, page)
+
+    def _extra_items(self, query: str, system: str, page: int) -> list[SourceItem]:
+        from . import extra_kinds
+
+        if self.spec.kind == "homebrew_hub":
+            return extra_kinds.hub_items(self.spec, self.session, query, system, page)
+        if self.spec.kind == "mame_free_roms":
+            return extra_kinds.mame_items(self.spec, self.session, query)
+        if self.spec.kind == "github_releases":
+            return extra_kinds.github_items(self.spec, query, system)
         return []
 
     def resolve(self, item: SourceItem) -> list[DownloadableFile]:
@@ -332,6 +347,15 @@ class ConfigurableSource:
             return self._resolve_api_json(item)
         if self.spec.kind == "html_index":
             return self._resolve_html_index(item)
+
+        from . import extra_kinds
+
+        if self.spec.kind == "homebrew_hub":
+            return extra_kinds.hub_files(self.spec, self.session, item)
+        if self.spec.kind == "mame_free_roms":
+            return extra_kinds.mame_files(self.spec, self.session, item)
+        if self.spec.kind == "github_releases":
+            return extra_kinds.github_files(self.spec, self.session, item)
         return []
 
     # ------------------------------------------------------------------

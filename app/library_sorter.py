@@ -60,6 +60,7 @@ SORTABLE_SYSTEMS: tuple[tuple[str, str], ...] = (
     ("gbc", "Game Boy Color (gbc)"),
     ("saturn", "Sega Saturn (saturn)"),
     ("dreamcast", "Sega Dreamcast (dreamcast)"),
+    ("arcade", "Arcade / MAME (arcade)"),
     ("pc", "PC Game (pc)"),
 )
 

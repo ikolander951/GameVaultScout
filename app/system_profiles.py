@@ -131,10 +131,10 @@ SYSTEM_PROFILES: dict[str, SystemProfile] = {
     "gc_wii": SystemProfile(
         id="gc_wii",
         name="GameCube / Wii",
-        valid_extensions=(".rvz", ".iso", ".gcz", ".wbfs", ".wia", ".ciso", ".gcm", ".wad"),
+        valid_extensions=(".rvz", ".iso", ".gcz", ".wbfs", ".wia", ".ciso", ".gcm", ".wad", ".dol"),
         min_rom_bytes=1 * 1024 * 1024,
         allow_windows_executables=False,
-        expected_summary="Single .rvz / .iso / .wbfs / .gcz / .wia disc image.",
+        expected_summary="Single .rvz / .iso / .wbfs / .gcz / .wia disc image, or a homebrew .dol.",
         magic_headers={
             ".rvz": ((0, b"RVZ\x01"),),
             ".wbfs": ((0, b"WBFS"),),
@@ -177,6 +177,14 @@ SYSTEM_PROFILES: dict[str, SystemProfile] = {
         allow_windows_executables=False,
         expected_summary="Single classic cartridge ROM file.",
     ),
+    "arcade": SystemProfile(
+        id="arcade",
+        name="Arcade (MAME)",
+        valid_extensions=(".zip", ".7z", ".chd"),
+        min_rom_bytes=1024,
+        allow_windows_executables=False,
+        expected_summary="One .zip per game, left packed, with the name MAME expects.",
+    ),
     "pc": SystemProfile(
         id="pc",
         name="PC Game (Windows)",
@@ -188,11 +196,12 @@ SYSTEM_PROFILES: dict[str, SystemProfile] = {
 }
 
 
+ARCHIVE_EXTENSIONS: set[str] = {".zip", ".7z", ".rar", ".tar", ".gz"}
+
 ALL_GAME_EXTENSIONS: set[str] = set()
 for _prof in SYSTEM_PROFILES.values():
     ALL_GAME_EXTENSIONS.update(_prof.valid_extensions)
-
-ARCHIVE_EXTENSIONS: set[str] = {".zip", ".7z", ".rar", ".tar", ".gz"}
+ALL_GAME_EXTENSIONS -= ARCHIVE_EXTENSIONS  # a zip is only a game in the arcade folder
 
 
 def detect_system_from_text(text: str) -> Optional[str]:
@@ -218,5 +227,18 @@ def detect_system_from_text(text: str) -> Optional[str]:
     return None
 
 
+# Library folders that share a profile with others
+_PROFILE_FOR_FOLDER: dict[str, str] = {
+    "gb": "retro",
+    "gbc": "retro",
+    "nes": "retro",
+    "snes": "retro",
+    "genesis": "retro",
+    "gc": "gc_wii",
+    "wii": "gc_wii",
+}
+
+
 def get_profile(system_id: str) -> SystemProfile:
+    system_id = _PROFILE_FOR_FOLDER.get(system_id, system_id)
     return SYSTEM_PROFILES.get(system_id, SYSTEM_PROFILES["switch"])

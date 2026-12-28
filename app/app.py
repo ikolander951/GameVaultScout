@@ -1621,6 +1621,7 @@ class GameVaultScoutWindow(QMainWindow):
             "rom_root": DEFAULT_ROM_ROOT,
             "bios_dir": DEFAULT_BIOS_DIR,
             "mods_dir": "",
+            "accepted_source_terms": [],
             "emulators": {},
             "sort_manifest_dir": DEFAULT_MANIFEST_DIR,
             "auto_sort_verified": False,
@@ -2373,6 +2374,12 @@ class GameVaultScoutWindow(QMainWindow):
             policy = "Openly licensed only (CC / CC0 / PD Mark); re-verified at download time"
         elif spec.kind == "html_index":
             policy = "Homebrew only via pdroms.de /?__df= links; local filtering (no site search)"
+        elif spec.kind == "homebrew_hub":
+            policy = "Games with a licence can be downloaded; the rest open in your browser. No ROM hacks or paid games"
+        elif spec.kind == "mame_free_roms":
+            policy = "Free for non-commercial use only; one request every 5 seconds"
+        elif spec.kind == "github_releases":
+            policy = "A short bundled list of homebrew, from each author's own releases"
         else:
             policy = "Discovery & browser import only — free creator-hosted projects; no automated download"
         return (
@@ -2411,24 +2418,21 @@ class GameVaultScoutWindow(QMainWindow):
         src_row.setSpacing(10)
         src_lbl = QLabel("Source (Bundled, Read-Only):")
         self.legal_source_combo = QComboBox()
-        self.legal_source_combo.setMinimumWidth(280)
+        self.legal_source_combo.setMinimumWidth(320)
         if self.legal_registry is not None:
             for spec in self.legal_registry.enabled_sources():
                 self.legal_source_combo.addItem(spec.name, spec.id)
         self.legal_source_combo.currentIndexChanged.connect(self._on_legal_source_changed)
 
-        self.legal_ua_lbl = QLabel(f"UA: {LEGAL_SOURCES_USER_AGENT}")
-        self.legal_ua_lbl.setObjectName("mutedLabel")
-
         src_row.addWidget(src_lbl)
         src_row.addWidget(self.legal_source_combo)
         src_row.addStretch(1)
-        src_row.addWidget(self.legal_ua_lbl)
         pc_layout.addLayout(src_row)
 
         self.legal_policy_lbl = QLabel("")
         self.legal_policy_lbl.setObjectName("mutedLabel")
         self.legal_policy_lbl.setWordWrap(True)
+        self.legal_policy_lbl.setToolTip(f"Identifies itself to every site as {LEGAL_SOURCES_USER_AGENT}")
         pc_layout.addWidget(self.legal_policy_lbl)
 
         # Search / Browse controls row
@@ -2478,7 +2482,8 @@ class GameVaultScoutWindow(QMainWindow):
         self.legal_results_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.legal_results_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Interactive)
         self.legal_results_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        self.legal_results_table.setColumnWidth(3, 220)
+        self.legal_results_table.setColumnWidth(3, 190)
+        self.legal_results_table.setMinimumHeight(110)
         self.legal_results_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.legal_results_table.setSelectionMode(QTableWidget.SingleSelection)
         self.legal_results_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -2499,7 +2504,7 @@ class GameVaultScoutWindow(QMainWindow):
         self.legal_queue_dl_btn.setCursor(Qt.PointingHandCursor)
         self.legal_queue_dl_btn.clicked.connect(self._queue_selected_legal_item)
 
-        self.legal_open_itch_btn = QPushButton("Open on itch.io")
+        self.legal_open_itch_btn = QPushButton("Open Page")
         self.legal_open_itch_btn.setObjectName("primaryBtn")
         self.legal_open_itch_btn.setCursor(Qt.PointingHandCursor)
         self.legal_open_itch_btn.clicked.connect(self._open_selected_legal_item_in_browser)
@@ -2535,7 +2540,7 @@ class GameVaultScoutWindow(QMainWindow):
         self.legal_queue_table.setShowGrid(False)
         self.legal_queue_table.verticalHeader().setVisible(False)
         self.legal_queue_table.verticalHeader().setDefaultSectionSize(32)
-        self.legal_queue_table.setMinimumHeight(140)
+        self.legal_queue_table.setMinimumHeight(96)
         self.legal_queue_badge_delegate = StatusBadgeDelegate(self.legal_queue_table)
         self.legal_queue_table.setItemDelegateForColumn(2, self.legal_queue_badge_delegate)
         self.legal_queue_table.itemSelectionChanged.connect(self._update_legal_queue_buttons)
@@ -2620,6 +2625,16 @@ class GameVaultScoutWindow(QMainWindow):
             self.legal_system_combo.setVisible(True)
             self.legal_page_spin.setVisible(False)
             self.legal_query_input.setPlaceholderText("Filter free itch.io feed items locally...")
+        elif spec.kind == "homebrew_hub" and spec.index:
+            for platform, label in spec.index["systems"].items():
+                self.legal_system_combo.addItem(str(label), str(platform))
+            self.legal_system_combo.setVisible(True)
+            self.legal_page_spin.setVisible(True)
+            self.legal_query_input.setPlaceholderText("Search Homebrew Hub by title...")
+        elif spec.kind in ("mame_free_roms", "github_releases"):
+            self.legal_system_combo.setVisible(False)
+            self.legal_page_spin.setVisible(False)
+            self.legal_query_input.setPlaceholderText("Filter this list by title...")
         else:
             self.legal_system_combo.setVisible(False)
             self.legal_page_spin.setVisible(True)
@@ -2673,8 +2688,12 @@ class GameVaultScoutWindow(QMainWindow):
             self.legal_results_table.setItem(r, 0, t_cell)
             self.legal_results_table.setItem(r, 1, QTableWidgetItem(item.author or item.source_id))
             self.legal_results_table.setItem(r, 2, QTableWidgetItem(item.system or "—"))
-            lic_text = item.license_url or (item.price if item.source_id == "itch_io" else "Bundled Homebrew")
-            self.legal_results_table.setItem(r, 3, QTableWidgetItem(lic_text))
+            lic_text = item.note or item.license_url or (
+                item.price if item.source_id == "itch_io" else "Bundled Homebrew"
+            )
+            lic_cell = QTableWidgetItem(lic_text)
+            lic_cell.setToolTip(lic_text)
+            self.legal_results_table.setItem(r, 3, lic_cell)
             mode_lbl = "Direct Queue" if item.downloadable else "Browser + Import"
             m_cell = QTableWidgetItem(mode_lbl)
             m_cell.setData(Qt.UserRole + 1, "success" if item.downloadable else "warning")
@@ -2690,7 +2709,10 @@ class GameVaultScoutWindow(QMainWindow):
     def _update_legal_action_states(self) -> None:
         spec = self._current_legal_spec()
         item = self._selected_legal_item()
-        is_discovery_only = bool(spec and (spec.kind == "feed_discovery_only" or not spec.allow_automated_download))
+        is_discovery_only = bool(
+            (spec and (spec.kind == "feed_discovery_only" or not spec.allow_automated_download))
+            or (item and not item.downloadable)
+        )
         self.legal_queue_dl_btn.setVisible(not is_discovery_only)
         self.legal_open_itch_btn.setVisible(is_discovery_only)
         self.legal_import_btn.setVisible(is_discovery_only)
@@ -2699,12 +2721,33 @@ class GameVaultScoutWindow(QMainWindow):
         self.legal_open_itch_btn.setEnabled(bool(item and is_discovery_only))
         self.legal_import_btn.setEnabled(bool(item and is_discovery_only))
 
+    def _accept_source_terms(self, spec: SourceSpec) -> bool:
+        """Show a source's conditions before its first download, and remember a yes."""
+        accepted = list(self.config.get("accepted_source_terms") or [])
+        if not spec.terms or spec.id in accepted:
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle(spec.name)
+        box.setText(spec.terms)
+        box.setInformativeText("Will you use these games for non-commercial use only?")
+        yes = box.addButton("Yes, I agree", QMessageBox.AcceptRole)
+        box.addButton("Cancel", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is not yes:
+            return False
+        self.config["accepted_source_terms"] = accepted + [spec.id]
+        self._write_config_file()
+        return True
+
     def _queue_selected_legal_item(self) -> None:
         item = self._selected_legal_item()
         spec = self._current_legal_spec()
         if item is None or spec is None or self.legal_session is None or self.legal_queue is None:
             return
         if self._legal_resolve_worker and self._legal_resolve_worker.isRunning():
+            return
+        if not self._accept_source_terms(spec):
             return
         self.legal_status_lbl.setText(f"Resolving files for '{item.title}'...")
         self.legal_queue_dl_btn.setEnabled(False)
@@ -2730,7 +2773,11 @@ class GameVaultScoutWindow(QMainWindow):
             if Path(cand.filename).suffix.lower() in {".zip", ".7z", ".rar", ".rom", ".gba", ".gb", ".gbc", ".nes", ".sfc", ".nds", ".iso", ".chd"}:
                 chosen = cand
                 break
-        sys_guess = detect_system_from_text(f"{chosen.title} {chosen.filename} {chosen.system}") or "generic"
+        sys_guess = (
+            chosen.system_id
+            or detect_system_from_text(f"{chosen.title} {chosen.filename} {chosen.system}")
+            or "generic"
+        )
         try:
             self.legal_queue.enqueue(chosen, system_id=sys_guess)
         except Exception as exc:
@@ -2773,7 +2820,9 @@ class GameVaultScoutWindow(QMainWindow):
         )
         if not chosen_path:
             return
-        sys_guess = detect_system_from_text(f"{item.title} {chosen_path} {item.system}") or "generic"
+        sys_guess = (
+            item.system_id or detect_system_from_text(f"{item.title} {chosen_path} {item.system}") or "generic"
+        )
         self.legal_status_lbl.setText(f"Importing '{Path(chosen_path).name}' into quarantine & auditing...")
         self.legal_import_btn.setEnabled(False)
         self._legal_import_worker = LegalImportWorker(

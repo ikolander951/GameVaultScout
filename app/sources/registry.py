@@ -21,7 +21,14 @@ BUNDLED_SOURCES_PATH = (BUNDLED_DATA_DIR / "sources.yaml").resolve()
 _SOURCE_ID_RE = re.compile(r"^[a-z0-9_]+$")
 _TEMPLATE_VAR_RE = re.compile(r"\{[a-zA-Z0-9_.]+\}")
 
-_ALLOWED_KINDS = frozenset({"api_json", "html_index", "feed_discovery_only"})
+_ALLOWED_KINDS = frozenset({
+    "api_json",
+    "html_index",
+    "feed_discovery_only",
+    "homebrew_hub",
+    "mame_free_roms",
+    "github_releases",
+})
 _ROOT_KEYS = frozenset({"schema_version", "sources"})
 _COMMON_SOURCE_KEYS = frozenset({
     "id",
@@ -35,11 +42,15 @@ _COMMON_SOURCE_KEYS = frozenset({
     "headers",
     "filters",
     "max_file_size_bytes",
+    "terms",
 })
 _KIND_REQUIRED_KEYS: dict[str, frozenset[str]] = {
     "api_json": frozenset({"search", "item"}),
     "html_index": frozenset({"index", "item"}),
     "feed_discovery_only": frozenset({"feeds"}),
+    "homebrew_hub": frozenset({"index"}),
+    "mame_free_roms": frozenset({"index"}),
+    "github_releases": frozenset({"index"}),
 }
 _RATE_KEYS = frozenset({
     "requests_per_second",
@@ -47,6 +58,23 @@ _RATE_KEYS = frozenset({
     "backoff_base_ms",
     "backoff_max_ms",
 })
+# The addresses each newer kind needs, with the placeholders that must be in them
+_INDEX_URLS_BY_KIND: dict[str, dict[str, tuple[str, ...]]] = {
+    "homebrew_hub": {
+        "search_url": (),
+        "entry_url": ("{id}",),
+        "file_url": ("{id}", "{file}"),
+        "page_url": ("{id}",),
+    },
+    "mame_free_roms": {"list_url": (), "file_url": ("{id}",)},
+    "github_releases": {
+        "page_url": ("{repo}",),
+        "release_url": ("{repo}",),
+        "asset_url": ("{repo}", "{asset}"),
+    },
+}
+_PROJECT_KEYS = frozenset({"repo", "title", "system", "license", "file_regex", "review"})
+_REPO_RE = re.compile(r"^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$")
 _API_SEARCH_KEYS = frozenset({"url", "params", "results", "fields"})
 _API_ITEM_KEYS = frozenset({"metadata_url", "files", "download_url", "checksums"})
 _HTML_INDEX_KEYS = frozenset({"url", "item_link", "systems"})
@@ -57,6 +85,9 @@ _FILTER_KEYS_BY_KIND: dict[str, frozenset[str]] = {
     "api_json": frozenset({"require_license_url_any", "reject_if_metadata", "forbid_query_params"}),
     "html_index": frozenset({"download_url_regex", "forbid_query_params"}),
     "feed_discovery_only": frozenset({"require_free", "allow_automated_download", "forbid_query_params"}),
+    "homebrew_hub": frozenset({"forbid_query_params"}),
+    "mame_free_roms": frozenset({"forbid_query_params"}),
+    "github_releases": frozenset({"forbid_query_params"}),
 }
 
 
@@ -100,6 +131,7 @@ class SourceSpec:
     filters: Mapping[str, Any]
     forbid_query_params: frozenset[str]
     allow_automated_download: bool
+    terms: str = ""  # shown once, and accepted by the user, before the first download
 
     def matches_host(self, host: str) -> bool:
         h = (host or "").strip().lower().rstrip(".")
@@ -268,6 +300,49 @@ def _validate_selector_dict(raw: Any, context: str) -> dict[str, str]:
                 raise SourcesSchemaError(f"{context}.regex: invalid regex: {exc}") from exc
         out[k] = v
     return out
+
+
+def _validate_new_kind_index(
+    raw: Any,
+    kind: str,
+    *,
+    hosts: tuple[str, ...],
+    compiled_patterns: tuple[re.Pattern[str], ...],
+    context: str,
+) -> dict[str, Any]:
+    urls = _INDEX_URLS_BY_KIND[kind]
+    extra = {"homebrew_hub": {"systems"}, "github_releases": {"systems", "projects"}}.get(kind, set())
+    keys = frozenset(urls) | frozenset(extra)
+    index = _check_keys(raw, allowed=keys, required=keys, context=context)
+    for key, placeholders in urls.items():
+        _validate_templated_url(index[key], hosts=hosts, compiled_patterns=compiled_patterns, context=f"{context}.{key}")
+        for placeholder in placeholders:
+            if placeholder not in index[key]:
+                raise SourcesSchemaError(f"{context}.{key} must contain {placeholder}.")
+    if "systems" in keys:
+        systems = index["systems"]
+        if not isinstance(systems, dict) or not systems or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in systems.items()
+        ):
+            raise SourcesSchemaError(f"{context}.systems must be a non-empty string mapping.")
+    if "projects" in keys:
+        projects = index["projects"]
+        if not isinstance(projects, list) or not projects:
+            raise SourcesSchemaError(f"{context}.projects must be a non-empty list.")
+        for n, project in enumerate(projects):
+            where = f"{context}.projects[{n}]"
+            _check_keys(project, allowed=_PROJECT_KEYS, required=_PROJECT_KEYS - {"review"}, context=where)
+            if not all(isinstance(v, str) and v.strip() for v in project.values()):
+                raise SourcesSchemaError(f"{where}: every value must be a non-empty string.")
+            if not _REPO_RE.fullmatch(project["repo"]):
+                raise SourcesSchemaError(f"{where}.repo must look like owner/name.")
+            if project["system"] not in index["systems"]:
+                raise SourcesSchemaError(f"{where}.system is not in this source's systems.")
+            try:
+                re.compile(project["file_regex"])
+            except re.error as exc:
+                raise SourcesSchemaError(f"{where}.file_regex invalid: {exc}") from exc
+    return index
 
 
 def parse_and_validate_sources_yaml(
@@ -537,6 +612,19 @@ def parse_and_validate_sources_yaml(
                 raise SourcesSchemaError(f"sources.{src_id}.filters.require_free must be a boolean.")
             allow_auto_dl = False
 
+        else:
+            index_cfg = _validate_new_kind_index(
+                src["index"],
+                kind,
+                hosts=hosts,
+                compiled_patterns=compiled_patterns,
+                context=f"sources.{src_id}.index",
+            )
+
+        terms = src.get("terms", "")
+        if not isinstance(terms, str):
+            raise SourcesSchemaError(f"sources.{src_id}.terms must be a string.")
+
         specs.append(
             SourceSpec(
                 id=src_id,
@@ -557,6 +645,7 @@ def parse_and_validate_sources_yaml(
                 filters=_freeze(filters_raw),
                 forbid_query_params=forbid_qp,
                 allow_automated_download=allow_auto_dl,
+                terms=terms.strip(),
             )
         )
 
