@@ -118,7 +118,9 @@ def _plain(text: str) -> str:
 
 
 def _version_in(text: str) -> str:
-    match = re.search(r"(?<![\d.])[vV]?(\d+(?:[._]\d+)+[a-z]?)", text)
+    match = re.search(r"(?<![\d.])[vV]?(\d+(?:[._]\d+)+[a-z]?)", text) or re.search(
+        r"(?<![a-zA-Z\d])[vV](\d{1,2})(?![\d.])", text
+    )
     return match.group(1).replace("_", ".") if match else ""
 
 

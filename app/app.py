@@ -67,6 +67,10 @@ from app_paths import (
     get_log_dir,
     is_portable_mode,
 )
+from emulator_ui import EmulatorSettings, GameLauncher
+from mods.library import ModLibrary
+from mods.saves import default_save_dirs
+from mods_page import ModsHost, ModsPage
 from bios_checker import (
     DEFAULT_BIOS_DIR,
     STATUS_MISSING,
@@ -151,7 +155,10 @@ from ui_widgets import (
     DropOverlay,
     EmptyStateWidget,
     FilterChipBar,
+    NAV_PAGES,
     NavRail,
+    PAGE_MODS,
+    PAGE_SETTINGS,
     SecurityLayersBar,
     StatusBadgeDelegate,
     ToastManager,
@@ -1132,6 +1139,8 @@ class GameVaultScoutWindow(QMainWindow):
         self._dl_speed_bps = 0.0
         self._vt_revealed = False
 
+        self.game_launcher = GameLauncher(self.config, self._write_config_file, self._toast, self)
+
         # Core shell: Left NavRail + Right Stacked Pages
         central = QWidget()
         shell_layout = QHBoxLayout(central)
@@ -1153,6 +1162,7 @@ class GameVaultScoutWindow(QMainWindow):
         self._build_vault_page()
         self._build_bios_page()
         self._build_legal_sources_page()
+        self._build_mods_page()
         self._build_settings_page()
         self._install_shortcuts()
         self._setup_tray_icon()
@@ -1171,6 +1181,7 @@ class GameVaultScoutWindow(QMainWindow):
 
         if self._persist_state and bool(self.config.get("auto_check_updates", True)):
             QTimer.singleShot(2500, lambda: self._check_for_updates(manual=False))
+            QTimer.singleShot(6000, self.mods_page.check_if_due)
 
     # ------------------------------------------------------------------
     # Qt Lifecycle Events
@@ -1255,6 +1266,8 @@ class GameVaultScoutWindow(QMainWindow):
         ):
             if worker and worker.isRunning():
                 worker.wait(3000)
+
+        self.mods_page.stop()
 
         if self._persist_state:
             self._save_window_state()
@@ -1359,6 +1372,8 @@ class GameVaultScoutWindow(QMainWindow):
             self.legal_open_itch_btn.setIcon(get_icon("external_link", "#ffffff", 15))
             self.legal_import_btn.setIcon(get_icon("file", p.text_primary, 15))
 
+        self.mods_page.apply_palette(p)
+
         # Settings icons & appearance segmented buttons
         self.lib_browse_btn.setIcon(get_icon("folder", p.text_primary, 14))
         self.lib_open_btn.setIcon(get_icon("external_link", p.text_primary, 14))
@@ -1452,16 +1467,9 @@ class GameVaultScoutWindow(QMainWindow):
 
         # View
         view_menu = menu_bar.addMenu("&View")
-        for idx, label, shortcut in (
-            (0, "Scout && Download", "Ctrl+1"),
-            (1, "Security Auditor", "Ctrl+2"),
-            (2, "Vault && Quarantine", "Ctrl+3"),
-            (3, "BIOS Checker", "Ctrl+4"),
-            (4, "Legal Sources", "Ctrl+5"),
-            (5, "Settings", "Ctrl+6"),
-        ):
-            act = QAction(label, self)
-            act.setShortcut(QKeySequence(shortcut))
+        for idx, (_icon, label) in enumerate(NAV_PAGES):
+            act = QAction(label.replace("&", "&&"), self)
+            act.setShortcut(QKeySequence(f"Ctrl+{idx + 1}"))
             act.triggered.connect(lambda _=False, i=idx: self._switch_page(i))
             view_menu.addAction(act)
 
@@ -1496,7 +1504,7 @@ class GameVaultScoutWindow(QMainWindow):
         tools_menu.addSeparator()
         act_settings = QAction("&Settings", self)
         act_settings.setShortcut(QKeySequence("Ctrl+,"))
-        act_settings.triggered.connect(lambda: self._switch_page(5))
+        act_settings.triggered.connect(lambda: self._switch_page(PAGE_SETTINGS))
         tools_menu.addAction(act_settings)
 
         # Help
@@ -1612,6 +1620,8 @@ class GameVaultScoutWindow(QMainWindow):
             "site_profiles": {},
             "rom_root": DEFAULT_ROM_ROOT,
             "bios_dir": DEFAULT_BIOS_DIR,
+            "mods_dir": "",
+            "emulators": {},
             "sort_manifest_dir": DEFAULT_MANIFEST_DIR,
             "auto_sort_verified": False,
             "better_on_pc_list": list(DEFAULT_BETTER_ON_PC_TITLES),
@@ -1658,6 +1668,7 @@ class GameVaultScoutWindow(QMainWindow):
         self.config["desktop_notifications"] = self.notify_chk.isChecked()
         self.config["auto_check_updates"] = self.auto_update_chk.isChecked()
         self.config["rom_root"] = self.rom_root_input.text().strip() or DEFAULT_ROM_ROOT
+        self.config["mods_dir"] = self.mods_dir_input.text().strip()
         self.config["bios_dir"] = self.bios_dir_input.text().strip() or DEFAULT_BIOS_DIR
         self.config["sort_manifest_dir"] = self.manifest_dir_input.text().strip() or DEFAULT_MANIFEST_DIR
         self.config["auto_sort_verified"] = self.auto_sort_chk.isChecked()
@@ -1671,6 +1682,9 @@ class GameVaultScoutWindow(QMainWindow):
             self.legal_queue.run_defender = bool(self.config["run_defender"])
             self.legal_queue.vt_api_key = str(self.config["vt_api_key"])
         self._write_config_file()
+        mods = self.mods_page
+        if not mods.busy and (mods.library.rom_root, mods.library.mods_dir) != (self._rom_root(), self._mods_dir()):
+            mods.set_library(ModLibrary(self._mods_dir(), self._rom_root()))
         self._refresh_vault_view(silent=True)
         self.toast.show_toast("Settings saved successfully", tone="success")
 
@@ -1685,6 +1699,9 @@ class GameVaultScoutWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Page Helpers
     # ------------------------------------------------------------------
+    def _toast(self, message: str, tone: str = "info") -> None:
+        self.toast.show_toast(message, tone=tone, duration_ms=6000 if tone in ("danger", "warning") else 3600)
+
     @staticmethod
     def _make_page_header(title: str, subtitle: str) -> tuple[QHBoxLayout, QLabel]:
         row = QHBoxLayout()
@@ -2911,6 +2928,44 @@ class GameVaultScoutWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Page 5: Settings
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Mods
+    # ------------------------------------------------------------------
+    def _mods_dir(self) -> Path:
+        chosen = str(self.config.get("mods_dir") or "").strip()
+        return Path(chosen) if chosen else self._rom_root().parent / "mods"
+
+    def _rom_root(self) -> Path:
+        return Path(str(self.config.get("rom_root") or DEFAULT_ROM_ROOT))
+
+    def _build_mods_page(self) -> None:
+        header, _title = self._make_page_header(
+            "Mods", "Patch your own games. The originals stay as they are."
+        )
+        host = ModsHost(
+            notify=self._toast,
+            play=self.game_launcher.play,
+            save_dirs=lambda system: [*self.game_launcher.save_dirs(system), *default_save_dirs(system)],
+            seven_zip=lambda: find_7z_executable() or "",
+            scan=self._scan_mod_download,
+            open_folder=self._open_local_dir,
+        )
+        self.mods_page = ModsPage(ModLibrary(self._mods_dir(), self._rom_root()), host, header)
+        self.mods_page.updates_changed.connect(self._on_mod_updates)
+        self.pages.addWidget(self.mods_page)
+
+    def _on_mod_updates(self, count: int) -> None:
+        self.nav_rail.set_badge(PAGE_MODS, str(count) if count else "", tone="warning" if count else "neutral")
+
+    def _scan_mod_download(self, file: Path) -> str:
+        """Runs on the mod worker's thread. Returns why the file must be refused, or an empty string."""
+        if not self.config.get("run_defender", True):
+            return ""
+        report = AuditReport(target_path=file, system_id="")
+        GameSecurityAuditor()._run_windows_defender(file, report)
+        threat = next((f.message for f in report.findings if f.severity == "CRITICAL"), "")
+        return f"Windows Defender flagged this download, so it was deleted. {threat}" if threat else ""
+
     def _build_settings_page(self) -> None:
         page = QWidget()
         page.setObjectName("pageContainer")
@@ -3091,8 +3146,22 @@ class GameVaultScoutWindow(QMainWindow):
         sr_btns.addWidget(self.settings_undo_sort_btn)
         sr_btns.addStretch(1)
 
+        mods_lbl = QLabel("Mods Folder (patches, earlier versions and save backups)")
+        mods_lbl.setObjectName("mutedLabel")
+        self.mods_dir_input = QLineEdit(str(self.config.get("mods_dir") or ""))
+        self.mods_dir_input.setPlaceholderText("Empty: a \"mods\" folder next to the ROM root folder")
+        mods_row = QHBoxLayout()
+        mods_row.setSpacing(8)
+        self.mods_browse_btn = QPushButton("Browse...")
+        self.mods_browse_btn.setCursor(Qt.PointingHandCursor)
+        self.mods_browse_btn.clicked.connect(lambda: self._browse_dir_into(self.mods_dir_input, "Select Mods Folder"))
+        mods_row.addWidget(self.mods_dir_input, 1)
+        mods_row.addWidget(self.mods_browse_btn)
+
         srl.addWidget(rom_lbl)
         srl.addLayout(rom_row)
+        srl.addWidget(mods_lbl)
+        srl.addLayout(mods_row)
         srl.addWidget(bios_lbl)
         srl.addLayout(bios_row)
         srl.addWidget(man_lbl)
@@ -3102,6 +3171,9 @@ class GameVaultScoutWindow(QMainWindow):
         srl.addWidget(self.better_on_pc_edit)
         srl.addLayout(sr_btns)
         sw_layout.addWidget(sort_sec)
+
+        self.emulator_settings = EmulatorSettings(self.game_launcher)
+        sw_layout.addWidget(self.emulator_settings)
 
         # Section 3: Security & Extraction
         sec_sec = QFrame()
@@ -3520,7 +3592,7 @@ class GameVaultScoutWindow(QMainWindow):
         grid.setHorizontalSpacing(24)
         grid.setVerticalSpacing(8)
         shortcuts = [
-            ("Ctrl + 1..5", "Switch between Scout, Auditor, Vault, BIOS, Settings"),
+            (f"Ctrl + 1..{len(NAV_PAGES)}", "Switch pages, in the order of the sidebar"),
             ("Ctrl + L", "Jump to Scout & focus URL input"),
             ("Ctrl + F", "Focus search/filter bar on current view"),
             ("Ctrl + O", "Open folder in Security Auditor"),

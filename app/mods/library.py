@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from mods import saves as saves_mod
 from mods.archives import ARCHIVE_EXTENSIONS, extract_patches
-from mods.catalogue import SOURCE_FILE, SOURCE_GAMEBANANA, SOURCE_GITHUB, Mod, load_catalogue, mod_from_json, slugify
+from mods.catalogue import SOURCE_FILE, SOURCE_GAMEBANANA, Mod, load_catalogue, mod_from_json, slugify
 from mods.fetch import Release, _version_in, download, latest_release, release_from_json
 from mods.games import GameCheck, check_game_file, fit_game_to_patch, identify_game
 from mods.patching import PatchError, apply_patch, detect_kind, read_patch_info
@@ -190,7 +190,8 @@ class ModLibrary:
             return STATUS_READY if patch else STATUS_NEEDS_PATCH
         if self.newer_release(mod):
             return STATUS_UPDATE_AVAILABLE
-        if patch and self._differs(patch.version, patch.source_hash, build):
+        # Any other patch counts, also an older one: the user chose it, so offer to build it.
+        if patch and (patch.version != build.version or patch.source_hash != build.source_hash):
             return STATUS_UPDATE_READY
         return STATUS_INSTALLED
 
@@ -246,7 +247,7 @@ class ModLibrary:
 
     def set_patch(self, mod: Mod, patch: Path, version: str = "", source_hash: str = "") -> PatchFile:
         read_patch_info(patch)
-        entry = PatchFile(str(patch), version or _version_in(patch.stem) or "1.0", source_hash)
+        entry = PatchFile(str(patch), version or _version_in(patch.stem), source_hash)
         self._patches[mod.id] = entry
         self._save()
         self._drop_unused_patches(mod, keep=patch)
@@ -254,10 +255,8 @@ class ModLibrary:
 
     @staticmethod
     def hash_for(mod: Mod, file: Path) -> str:
-        """The checksum the mod's site publishes for this kind of file, to recognise it later."""
-        name = {SOURCE_GAMEBANANA: "md5", SOURCE_GITHUB: "sha256"}.get(mod.source_type)
-        if not name:
-            return ""
+        """The kind of checksum the mod's site publishes, so the same file is recognised there later."""
+        name = "md5" if mod.source_type == SOURCE_GAMEBANANA else "sha256"
         with open(file, "rb") as fh:
             return hashlib.file_digest(fh, name).hexdigest()
 
@@ -365,7 +364,7 @@ class ModLibrary:
             current = self.build(mod)
             if output.exists() and not (current and os.path.samefile(output, current.path)):
                 raise PatchError(f"{output} already exists and this app didn't make it. Move or rename it first.")
-            backup = self._back_up_before(mod, save_dirs, f"before {patch.version}", report)
+            backup = self._back_up_before(mod, save_dirs, f"before {patch.version or 'patching'}", report)
             part.unlink(missing_ok=True)
             apply_patch(patch_path, source, part, lambda d, t: report("Building the modded game", d, t))
             build = Build(str(output), patch.version, _now(), patch.source_hash)
@@ -420,7 +419,7 @@ class ModLibrary:
         earlier = self.previous(mod)
         if earlier is None:
             raise PatchError("There's no earlier version to go back to.")
-        backup = self._back_up_before(mod, save_dirs, f"before going back to {earlier.version}", report)
+        backup = self._back_up_before(mod, save_dirs, f"before going back {earlier.version}".strip(), report)
         report("Switching versions", 0, 0)
         folder = Path(earlier.path).parent
         output = self._output_path(mod, Path(earlier.path).suffix)

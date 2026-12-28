@@ -264,6 +264,50 @@ def _draw_icon(painter: QPainter, name: str, color: QColor) -> None:
             ey = 12.0 + dy
             painter.drawLine(QPointF(sx, sy), QPointF(ex, ey))
 
+    elif name == "puzzle":
+        piece = QPainterPath()
+        piece.moveTo(4.0, 8.0)
+        piece.lineTo(8.6, 8.0)
+        piece.cubicTo(7.0, 3.0, 14.0, 3.0, 12.4, 8.0)
+        piece.lineTo(17.0, 8.0)
+        piece.lineTo(17.0, 12.2)
+        piece.cubicTo(22.0, 10.6, 22.0, 17.4, 17.0, 15.8)
+        piece.lineTo(17.0, 20.5)
+        piece.lineTo(4.0, 20.5)
+        piece.closeSubpath()
+        painter.drawPath(piece)
+
+    elif name == "play":
+        tri = QPainterPath()
+        tri.moveTo(7.5, 4.5)
+        tri.lineTo(19.0, 12.0)
+        tri.lineTo(7.5, 19.5)
+        tri.closeSubpath()
+        painter.setBrush(color)
+        painter.drawPath(tri)
+
+    elif name == "gamepad":
+        painter.drawRoundedRect(QRectF(2.5, 6.5, 19.0, 11.5), 5.5, 5.5)
+        painter.drawLine(QPointF(8.0, 9.8), QPointF(8.0, 14.8))
+        painter.drawLine(QPointF(5.5, 12.3), QPointF(10.5, 12.3))
+        painter.setBrush(color)
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(QPointF(15.0, 13.8), 1.25, 1.25)
+        painter.drawEllipse(QPointF(17.8, 10.9), 1.25, 1.25)
+
+    elif name == "undo":
+        painter.drawPolyline([QPointF(8.0, 4.5), QPointF(3.8, 8.7), QPointF(8.0, 12.9)])
+        back = QPainterPath()
+        back.moveTo(4.2, 8.7)
+        back.lineTo(14.5, 8.7)
+        back.cubicTo(22.0, 8.7, 22.0, 19.5, 14.5, 19.5)
+        back.lineTo(8.0, 19.5)
+        painter.drawPath(back)
+
+    elif name == "plus":
+        painter.drawLine(QPointF(12.0, 5.0), QPointF(12.0, 19.0))
+        painter.drawLine(QPointF(5.0, 12.0), QPointF(19.0, 12.0))
+
     else:
         painter.drawEllipse(QRectF(5.0, 5.0, 14.0, 14.0))
 
