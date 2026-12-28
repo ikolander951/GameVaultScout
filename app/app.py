@@ -64,12 +64,14 @@ from app_paths import (
     get_app_root,
     get_assets_dir,
     get_config_path,
+    get_data_dir,
     get_log_dir,
     is_portable_mode,
 )
 from emulator_ui import EmulatorSettings, GameLauncher
 from mods.library import ModLibrary
 from mods.saves import default_save_dirs
+from games_page import GamesPage
 from mods_page import ModsHost, ModsPage
 from bios_checker import (
     DEFAULT_BIOS_DIR,
@@ -1162,6 +1164,7 @@ class GameVaultScoutWindow(QMainWindow):
         self._build_vault_page()
         self._build_bios_page()
         self._build_legal_sources_page()
+        self._build_games_page()
         self._build_mods_page()
         self._build_settings_page()
         self._install_shortcuts()
@@ -1267,6 +1270,7 @@ class GameVaultScoutWindow(QMainWindow):
             if worker and worker.isRunning():
                 worker.wait(3000)
 
+        self.games_page.stop()
         self.mods_page.stop()
 
         if self._persist_state:
@@ -1372,6 +1376,7 @@ class GameVaultScoutWindow(QMainWindow):
             self.legal_open_itch_btn.setIcon(get_icon("external_link", "#ffffff", 15))
             self.legal_import_btn.setIcon(get_icon("file", p.text_primary, 15))
 
+        self.games_page.apply_palette(p)
         self.mods_page.apply_palette(p)
 
         # Settings icons & appearance segmented buttons
@@ -1683,6 +1688,7 @@ class GameVaultScoutWindow(QMainWindow):
             self.legal_queue.run_defender = bool(self.config["run_defender"])
             self.legal_queue.vt_api_key = str(self.config["vt_api_key"])
         self._write_config_file()
+        self.games_page.set_rom_root(self._rom_root())
         mods = self.mods_page
         if not mods.busy and (mods.library.rom_root, mods.library.mods_dir) != (self._rom_root(), self._mods_dir()):
             mods.set_library(ModLibrary(self._mods_dir(), self._rom_root()))
@@ -2986,6 +2992,18 @@ class GameVaultScoutWindow(QMainWindow):
 
     def _rom_root(self) -> Path:
         return Path(str(self.config.get("rom_root") or DEFAULT_ROM_ROOT))
+
+    def _build_games_page(self) -> None:
+        header, _title = self._make_page_header("My Games", "The games in your ROM folder. Double-click one to play.")
+        self.games_page = GamesPage(
+            self._rom_root(),
+            get_data_dir() / "art",
+            self.game_launcher,
+            self._open_local_dir,
+            self._toast,
+            header,
+        )
+        self.pages.addWidget(self.games_page)
 
     def _build_mods_page(self) -> None:
         header, _title = self._make_page_header(

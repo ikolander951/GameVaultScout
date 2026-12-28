@@ -35,10 +35,11 @@ NAV_PAGES = (
     ("hard_drive", "Vault & Quarantine"),
     ("layers", "BIOS Checker"),
     ("shield_check", "Legal Sources"),
+    ("gamepad", "My Games"),
     ("puzzle", "Mods"),
     ("sliders", "Settings"),
 )
-PAGE_MODS = 5
+PAGE_MODS = 6
 PAGE_SETTINGS = len(NAV_PAGES) - 1
 
 
@@ -656,23 +657,23 @@ class EmptyStateWidget(QFrame):
         b_layout.addWidget(self.icon_lbl)
         outer.addWidget(self.badge, 0, Qt.AlignCenter)
 
-        title_lbl = QLabel(title)
-        title_lbl.setAlignment(Qt.AlignCenter)
+        self.title_lbl = QLabel(title)
+        self.title_lbl.setAlignment(Qt.AlignCenter)
         tfont = QFont()
         tfont.setPointSize(13)
         tfont.setWeight(QFont.DemiBold)
-        title_lbl.setFont(tfont)
-        outer.addWidget(title_lbl, 0, Qt.AlignCenter)
+        self.title_lbl.setFont(tfont)
+        outer.addWidget(self.title_lbl, 0, Qt.AlignCenter)
 
-        desc_lbl = QLabel(description)
-        desc_lbl.setObjectName("mutedLabel")
-        desc_lbl.setAlignment(Qt.AlignCenter)
-        desc_lbl.setWordWrap(True)
-        desc_lbl.setFixedWidth(480)
+        self.desc_lbl = QLabel(description)
+        self.desc_lbl.setObjectName("mutedLabel")
+        self.desc_lbl.setAlignment(Qt.AlignCenter)
+        self.desc_lbl.setWordWrap(True)
+        self.desc_lbl.setFixedWidth(480)
         # An alignment flag makes the layout ignore height-for-width and clip wrapped text, so centre with stretches.
         desc_row = QHBoxLayout()
         desc_row.addStretch(1)
-        desc_row.addWidget(desc_lbl)
+        desc_row.addWidget(self.desc_lbl)
         desc_row.addStretch(1)
         outer.addLayout(desc_row)
 
@@ -681,6 +682,10 @@ class EmptyStateWidget(QFrame):
         self.actions_row.setAlignment(Qt.AlignCenter)
         outer.addLayout(self.actions_row)
         outer.addStretch(1)
+
+    def set_text(self, title: str, description: str) -> None:
+        self.title_lbl.setText(title)
+        self.desc_lbl.setText(description)
 
     def add_action_button(self, btn: QPushButton) -> None:
         btn.setMinimumHeight(36)

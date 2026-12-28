@@ -405,6 +405,12 @@ QLabel#detailTitle {{
     font-weight: 700;
 }}
 
+QListView#gameGrid {{
+    background: transparent;
+    border: none;
+    outline: none;
+}}
+
 QLabel#stepNumber {{
     background-color: {p.accent_soft};
     color: {p.accent};
