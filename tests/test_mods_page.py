@@ -134,6 +134,15 @@ class ModsPageTests(unittest.TestCase):
         self.assertEqual(self.said[-1], ("Online Mod 1.0 is ready to play.", "success"))
         self.assertEqual(self.library.game(self.online), str(rvz))
 
+    def test_picking_a_patch_checks_the_game_again(self) -> None:
+        self.page.use_game(self.online, self.write("game2.iso", fake_disc(seed=5)))
+        self.wait()
+        self.assertIsNone(self.page._checks["online"].ok)
+        self.page.use_patch_file(self.online, self.v1)
+        self.wait()
+        self.assertIn("not the exact version", self.page.game_step.note.text())
+        self.assertFalse(self.page.build_btn.isEnabled())
+
     def test_wrong_game_stops_the_build(self) -> None:
         self.library.set_patch(self.online, self.v1)
         other = self.write("other.iso", fake_disc("GZZE01", "Other"))

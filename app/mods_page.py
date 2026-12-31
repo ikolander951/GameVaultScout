@@ -795,6 +795,9 @@ class ModsPage(QWidget):
             return
         # The patch knows exactly which game it needs, so an earlier answer may no longer hold.
         self._checks.pop(mod.id, None)
+        game = self.library.game(mod)
+        if game and Path(game).is_file():
+            self.use_game(mod, Path(game))
 
     def _download(self) -> None:
         mod = self._mod()
