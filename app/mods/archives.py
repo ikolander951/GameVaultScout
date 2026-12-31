@@ -7,6 +7,7 @@ import subprocess
 import zipfile
 from pathlib import Path, PurePosixPath
 
+from app_paths import program_on_path
 from mods.patching import PATCH_EXTENSIONS, PatchError
 
 ARCHIVE_EXTENSIONS = (".zip", ".7z")
@@ -28,7 +29,7 @@ def _bsdtar() -> str:
     built_in = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tar.exe"
     if os.name == "nt" and built_in.exists():
         return str(built_in)
-    return shutil.which("bsdtar") or ""
+    return program_on_path("bsdtar")
 
 
 def _run(cmd: list[str]) -> str:

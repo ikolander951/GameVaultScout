@@ -11,7 +11,7 @@ from urllib.parse import unquote, urlparse
 
 from PySide6.QtCore import QThread, Signal
 
-from app_paths import get_app_root
+from app_paths import get_app_root, program_on_path
 from scraper import ScrapedItem, UniversalGameScraper
 from security_audit import AuditReport, GameSecurityAuditor
 from site_profiles import AdaptiveHostController, RobotsPolicyCache, SiteProfileManager
@@ -24,7 +24,7 @@ def safe_filename(name: str) -> str:
 
 def find_7z_executable() -> Optional[str]:
     """Locate 7z CLI binary across PATH, bundled tools, and standard Windows install paths."""
-    on_path = shutil.which("7z")
+    on_path = program_on_path("7z")
     if on_path:
         return on_path
     candidates = [

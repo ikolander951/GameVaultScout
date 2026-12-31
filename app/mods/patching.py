@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator, Optional
 
+from mods import djw
+
 # (bytes_done, bytes_total). Raise PatchCancelled from it to stop.
 Progress = Callable[[int, int], None]
 
@@ -382,6 +384,10 @@ def _vcd_int(data, pos: int) -> tuple[int, int]:
             raise PatchError("The patch file is damaged.")
 
 
+# How an xdelta patch can pack its sections
+_DJW, _LZMA = 1, 2
+
+
 class _VcdiffHeader:
     def __init__(self, patch: memoryview) -> None:
         if patch[3] != 0:
@@ -407,7 +413,8 @@ class _VcdiffHeader:
 class _Section:
     """One of a patch's three streams. LZMA state carries over from window to window."""
 
-    def __init__(self) -> None:
+    def __init__(self, compressor: int) -> None:
+        self._compressor = compressor
         self._lzma: Optional[lzma.LZMADecompressor] = None
 
     def read(self, raw: bytes, compressed: bool, limit: int) -> bytes:
@@ -416,6 +423,11 @@ class _Section:
         size, pos = _vcd_int(raw, 0)
         if size > limit:
             raise PatchError("The patch file is damaged.")
+        if self._compressor == _DJW:
+            try:
+                return djw.unpack(raw[pos:], size)
+            except djw.DjwError as exc:
+                raise PatchError("The patch file is damaged.") from exc
         if self._lzma is None:
             self._lzma = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=512 * 1024 * 1024)
         try:
@@ -499,12 +511,12 @@ def _run_xdelta(
 ) -> int:
     """Decode every window (or just the first few that use the game). Returns how many proved the game right."""
     header = _VcdiffHeader(patch)
-    if header.compressor not in (0, 2):
+    if header.compressor not in (0, _DJW, _LZMA):
         raise PatchError(
             "This xdelta patch uses an old compression type this app can't read. "
             "Ask the mod's page for a newer patch file."
         )
-    sections = (_Section(), _Section(), _Section())
+    sections = tuple(_Section(header.compressor) for _ in range(3))
     pos, end = header.first_window, len(patch)
     written = checked = 0
     with _map_read(source) as src:

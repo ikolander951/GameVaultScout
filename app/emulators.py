@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
+
+from app_paths import program_on_path
 
 ROM = "{rom}"
 CORE = "{core}"
@@ -198,7 +199,7 @@ def find_emulators(search_dirs: Optional[Iterable[Path]] = None) -> list[Emulato
     if search_dirs is None:
         for kind in KINDS:
             for name in kind.programs:
-                program = shutil.which(name) if "*" not in name and kind.name not in found else None
+                program = program_on_path(name) if "*" not in name and kind.name not in found else None
                 if program:
                     found[kind.name] = Emulator(Path(program), kind.name, kind.args)
     return [found[k.name] for k in KINDS if k.name in found]

@@ -148,6 +148,26 @@ class GameLauncherTests(unittest.TestCase):
         self.assertFalse(self.launcher.play("gc", self.dir / "gone.iso"))
         self.assertEqual(self.said, [("That game file isn't there any more.", "warning")])
 
+    def test_programs_come_from_path_and_never_the_current_folder(self) -> None:
+        import app_paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            here, there = Path(tmp, "here"), Path(tmp, "there")
+            for folder in (here, there):
+                folder.mkdir()
+                program = folder / ("dolphin-emu.exe" if os.name == "nt" else "dolphin-emu")
+                program.write_bytes(b"x")
+                program.chmod(0o755)
+            before = os.getcwd()
+            os.chdir(here)
+            try:
+                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", str(there)])}):
+                    self.assertEqual(Path(app_paths.program_on_path("dolphin-emu")).parent, there)
+                with mock.patch.dict(os.environ, {"PATH": "."}):
+                    self.assertEqual(app_paths.program_on_path("dolphin-emu"), "")
+            finally:
+                os.chdir(before)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import lzma
+import random
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ for folder in (APP_DIR, Path(__file__).resolve().parent):
         sys.path.insert(0, str(folder))
 
 from mod_helpers import fake_disc, make_bps, make_ips, make_ups, tweak  # noqa: E402
+from mods import djw  # noqa: E402
 from mods.patching import (  # noqa: E402
     PatchCancelled,
     PatchError,
@@ -76,15 +78,38 @@ class PatchingTests(unittest.TestCase):
 
     def test_xdelta_files_from_the_real_tool(self) -> None:
         old = lzma.decompress((FIXTURES / "original.bin.xz").read_bytes())
-        for name in ("plain.xdelta", "lzma.xdelta"):
+        for name in ("plain.xdelta", "lzma.xdelta", "djw.xdelta"):
             patch = (FIXTURES / name).read_bytes()
             self.assertEqual(hashlib.sha256(self._apply(patch, old)).hexdigest(), XDELTA_RESULT, name)
         self.assertEqual(read_patch_info(FIXTURES / "plain.xdelta").source_name, "a.bin")
 
-    def test_xdelta_old_compression_says_so(self) -> None:
-        old = lzma.decompress((FIXTURES / "original.bin.xz").read_bytes())
+    def test_xdelta_unknown_compression_says_so(self) -> None:
+        patch = bytearray((FIXTURES / "djw.xdelta").read_bytes())
+        self.assertEqual(patch[5], 1)
+        patch[5] = 16  # FGK, which xdelta3 itself calls experimental
         with self.assertRaisesRegex(PatchError, "old compression"):
-            self._apply((FIXTURES / "djw.xdelta").read_bytes(), old)
+            self._apply(bytes(patch), b"x" * 100)
+
+    def test_djw_sections_that_are_damaged(self) -> None:
+        rng = random.Random(5)
+        whole = (FIXTURES / "djw.xdelta").read_bytes()
+        old = lzma.decompress((FIXTURES / "original.bin.xz").read_bytes())
+        refused = 0
+        for _ in range(60):
+            patch = bytearray(whole)
+            patch[rng.randrange(60, len(patch))] ^= 1 << rng.randrange(8)
+            try:
+                out = self._apply(bytes(patch), old)
+            except PatchError:
+                refused += 1
+            else:  # a bit nothing reads, such as the padding after a section
+                self.assertEqual(hashlib.sha256(out).hexdigest(), XDELTA_RESULT)
+        self.assertGreater(refused, 50)
+        with self.assertRaises(PatchError):
+            self._apply(whole[:-40], old)
+        for junk in (b"", b"\0", b"\xff" * 200, rng.randbytes(400)):
+            with self.assertRaises(djw.DjwError):
+                djw.unpack(junk, 5000)
 
     def test_wrong_game_is_refused_and_leaves_nothing(self) -> None:
         old = fake_disc()
