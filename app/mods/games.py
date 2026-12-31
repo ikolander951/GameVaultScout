@@ -45,6 +45,8 @@ _DISC_CONTAINERS = {
     b"\x01\xc0\x0b\xb1": "GCZ",
     b"CISO": "CISO",
 }
+COMPRESSED_DISCS = (".rvz", ".wia", ".gcz", ".ciso")
+_GC_MAGIC = b"\xc2\x33\x9f\x3d"
 _CART_LIMIT = 80 * 1024 * 1024
 _REGIONS = {
     "E": "USA", "P": "Europe", "J": "Japan", "K": "Korea", "D": "Germany",
@@ -60,6 +62,8 @@ class GameFile:
     title: str = ""
     # Why no patch can use this file as it is (compressed disc, archive...). Empty when it is fine.
     problem: str = ""
+    # "RVZ", "GCZ"...: a disc that Dolphin's own tool can turn back into an ISO.
+    container: str = ""
 
     @property
     def region(self) -> str:
@@ -118,13 +122,18 @@ def identify_game(path: Path, system: str = "") -> GameFile:
     ext = path.suffix.lower()
     if head[:4] in _DISC_CONTAINERS:
         kind = _DISC_CONTAINERS[head[:4]]
+        # RVZ and WIA keep the first 128 bytes of the disc, with its ID and title, at 0x58.
+        disc = head[0x58:0xD8] if kind in ("RVZ", "WIA") else b""
+        known = disc[0x1C:0x20] == _GC_MAGIC
         return GameFile(
-            path, "gc", problem=f"This disc is stored as {kind}. In Dolphin, right-click the game, choose "
-            "Convert File and pick ISO, then use that file."
+            path, "gc", _ascii(disc[:6]) if known else "", _ascii(disc[0x20:]) if known else "",
+            f"This disc is stored as {kind}. In Dolphin, right-click the game, choose "
+            "Convert File and pick ISO, then use that file.",
+            kind,
         )
     if head[:4] == b"PK\x03\x04" or head[:6] == b"7z\xbc\xaf\x27\x1c":
         return GameFile(path, system, problem="This game is inside a zip or 7z file. Unpack it first.")
-    if head[0x1C:0x20] == b"\xc2\x33\x9f\x3d":
+    if head[0x1C:0x20] == _GC_MAGIC:
         problem = ""
         if head[0x200:0x204] == b"NKIT":
             problem = "This is an NKit copy, which is missing data the patch needs. Convert it back to a full ISO first."
@@ -177,19 +186,32 @@ def check_game_file(
     hashes: Optional[dict[str, str]] = None,
     patch: Optional[Path] = None,
     progress: Optional[Progress] = None,
+    can_convert: bool = False,
 ) -> GameCheck:
-    """Is this the game (and the exact version) the mod needs? Plain-language answer."""
+    """
+    Is this the game (and the exact version) the mod needs? Plain-language answer.
+
+    `can_convert`: a compressed disc gets converted before building, so it isn't a problem by itself.
+    """
     if not path.is_file():
         return GameCheck(False, "That file isn't there any more.")
     game = identify_game(path, system)
     needs = wanted_name or "the original game"
-    if game.problem:
+    converts = can_convert and bool(game.container)
+    if game.problem and not converts:
         return GameCheck(False, game.problem, game)
     if system and game.system != system:
         found = SYSTEMS[game.system].name if game.system in SYSTEMS else "another kind of"
         return GameCheck(False, f"That looks like a {found} file. This mod is for {SYSTEMS[system].name}.", game)
     if wanted_id and game.game_id and game.game_id != wanted_id:
         return GameCheck(False, f"This is {game.label}. The mod needs {needs}, ID {wanted_id}.", game)
+    if converts:
+        return GameCheck(
+            None,
+            f"{game.label} is stored as {game.container}. Building makes a temporary ISO from it and checks "
+            "the version then. Your file stays as it is.",
+            game,
+        )
     if patch is not None:
         result = check_game(patch, path, progress)
         if result is False:

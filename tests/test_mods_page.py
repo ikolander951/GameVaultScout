@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -100,6 +101,38 @@ class ModsPageTests(unittest.TestCase):
         self.wait()
         self.assertEqual(self.library.build(self.online).version, "1.0")
         self.assertEqual(self.library.status(self.online), STATUS_UPDATE_READY)
+
+    def test_compressed_disc_builds_when_dolphin_is_here(self) -> None:
+        rvz = self.write("game.rvz", b"RVZ\x01" + bytes(0x54) + self.old[:0x80] + bytes(400))
+        self.library.set_patch(self.online, self.v1)
+        self.page.use_game(self.online, rvz)
+        self.wait()
+        self.assertIn("In Dolphin, right-click the game", self.page.game_step.note.text())
+        self.assertFalse(self.page.build_btn.isEnabled())
+
+        self.page.host = replace(self.page.host, disc_tool=lambda: Path("DolphinTool.exe"))
+        discs = [self.old, fake_disc(seed=5)]
+
+        def convert(tool, source, folder, keep_going):
+            keep_going()
+            out = folder / "game.iso"
+            out.write_bytes(discs.pop())
+            return out
+
+        with mock.patch("mods.library.convert_to_iso", side_effect=convert):
+            self.page.use_game(self.online, rvz)
+            self.wait()
+            self.assertIn("temporary ISO", self.page.game_step.note.text())
+            self.page.build_btn.click()
+            self.wait()
+            self.assertEqual(self.said[-1][1], "danger")
+            self.assertIsNone(self.library.build(self.online))
+            self.page.use_game(self.online, rvz)
+            self.wait()
+            self.page.build_btn.click()
+            self.wait()
+        self.assertEqual(self.said[-1], ("Online Mod 1.0 is ready to play.", "success"))
+        self.assertEqual(self.library.game(self.online), str(rvz))
 
     def test_wrong_game_stops_the_build(self) -> None:
         self.library.set_patch(self.online, self.v1)

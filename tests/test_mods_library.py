@@ -38,6 +38,11 @@ DISC = Mod("test-disc", "Test: Disc Mod", "gc", page="https://gamebanana.com/mod
            source={"mod_id": 1, "file_regex": r"^patch_v.*\.zip$"}, game_name="Test Game (USA)", game_id="GTSE01")
 
 
+def fake_rvz(game_id: str = "GTSE01") -> bytes:
+    """Only the parts of an RVZ file this app reads: the magic and the disc's first 128 bytes at 0x58."""
+    return b"RVZ\x01" + bytes(0x54) + fake_disc(game_id)[:0x80] + bytes(400)
+
+
 class TempDirCase(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -52,6 +57,19 @@ class TempDirCase(unittest.TestCase):
 
 
 class GameTests(TempDirCase):
+    def test_compressed_disc(self) -> None:
+        rvz = self.file("a.rvz", fake_rvz())
+        found = identify_game(rvz)
+        self.assertEqual((found.label, found.container), ("Test Game (USA, GTSE01)", "RVZ"))
+        wants = {"system": "gc", "wanted_id": "GTSE01", "wanted_name": "Test Game (USA)"}
+        self.assertIs(check_game_file(rvz, **wants).ok, False)
+        waiting = check_game_file(rvz, can_convert=True, **wants)
+        self.assertIsNone(waiting.ok)
+        self.assertIn("temporary ISO", waiting.message)
+        other = check_game_file(self.file("b.rvz", fake_rvz("GZZE01")), can_convert=True, **wants)
+        self.assertIs(other.ok, False)
+        self.assertIn("ID GTSE01", other.message)
+
     def test_identifies_each_console(self) -> None:
         gba = bytearray(1024)
         gba[0xA0:0xB0] = b"TESTADVANCE\0ATSE"
@@ -172,6 +190,35 @@ class LibraryTests(TempDirCase):
         self.assertEqual(out.read_bytes(), two)
         self.assertEqual(self.game.read_bytes(), fake_disc())
         self.assertEqual(len(list((self.dir / "mods" / "test-disc" / "previous").iterdir())), 1)
+
+    def test_a_compressed_disc_is_converted_then_cleaned_up(self) -> None:
+        new = self._patch("1.0", 1)
+        rvz = self.file("game.rvz", fake_rvz())
+        work = self.dir / "mods" / "test-disc" / "disc"
+        self.file("mods/test-disc/disc/left over.iso", b"old")
+
+        def convert(tool, source, folder, keep_going):
+            self.assertEqual((tool, source, list(folder.iterdir())), (Path("tool"), rvz, []))
+            keep_going()
+            out = folder / "game.iso"
+            out.write_bytes(fake_disc())
+            return out
+
+        said: list[str] = []
+        with mock.patch.object(lib_mod, "convert_to_iso", side_effect=convert) as run:
+            with self.lib.plain_disc(DISC, rvz, Path("tool"), lambda text, d, t: said.append(text)) as disc:
+                self.assertTrue(self.lib.check_game(DISC, disc).ok)
+                built = self.lib.install(DISC, disc, picked=rvz).build
+            with self.lib.plain_disc(DISC, self.game, Path("tool")) as disc:
+                self.assertEqual(disc, self.game)
+            with self.lib.plain_disc(DISC, rvz, None) as disc:
+                self.assertEqual(disc, rvz)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(said, ["Converting your game"])
+        self.assertEqual(Path(built.path).read_bytes(), new)
+        self.assertEqual(self.lib.game(DISC), str(rvz))
+        self.assertFalse(work.exists())
+        self.assertEqual(rvz.read_bytes(), fake_rvz())
 
     def test_only_one_previous_version_is_kept(self) -> None:
         for number in range(1, 4):

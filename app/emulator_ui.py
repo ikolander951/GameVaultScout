@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 import emulators
 from emulators import Emulator, LaunchError
+from mods.disc_convert import find_dolphin_tool
 
 
 class GameLauncher(QObject):
@@ -82,6 +83,15 @@ class GameLauncher(QObject):
     def save_dirs(self, system: str) -> list[Path]:
         emulator = self.emulator_for(system)
         return emulators.save_dirs(emulator) if emulator else []
+
+    def disc_tool(self) -> Optional[Path]:
+        """Dolphin's command line program, which turns compressed discs back into ISOs."""
+        for emulator in (self.emulator_for("gc"), *self.found()):
+            if emulator and emulator.name == "Dolphin":
+                tool = find_dolphin_tool(emulator.program)
+                if tool:
+                    return tool
+        return None
 
     def play(self, system: str, rom: Path) -> bool:
         emulator = self.emulator_for(system) or self.ask_for_emulator(system)

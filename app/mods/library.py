@@ -15,14 +15,16 @@ import json
 import os
 import re
 import shutil
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 from mods import saves as saves_mod
 from mods.archives import ARCHIVE_EXTENSIONS, extract_patches
 from mods.catalogue import SOURCE_FILE, SOURCE_GAMEBANANA, Mod, load_catalogue, mod_from_json, slugify
+from mods.disc_convert import convert_to_iso
 from mods.fetch import Release, _version_in, download, latest_release, release_from_json
 from mods.games import GameCheck, check_game_file, fit_game_to_patch, identify_game
 from mods.patching import PatchError, apply_patch, detect_kind, read_patch_info
@@ -319,7 +321,9 @@ class ModLibrary:
 
     # -- building ----------------------------------------------------------
 
-    def check_game(self, mod: Mod, path: Path, report: Report = _no_report) -> GameCheck:
+    def check_game(
+        self, mod: Mod, path: Path, report: Report = _no_report, can_convert: bool = False
+    ) -> GameCheck:
         patch = self.patch(mod)
         return check_game_file(
             path,
@@ -329,7 +333,29 @@ class ModLibrary:
             hashes=mod.game_hashes,
             patch=Path(patch.path) if patch else None,
             progress=lambda d, t: report("Checking your game", d, t),
+            can_convert=can_convert,
         )
+
+    @contextmanager
+    def plain_disc(
+        self, mod: Mod, game: Path, disc_tool: Optional[Path], report: Report = _no_report
+    ) -> Iterator[Path]:
+        """The game as a file patches can use. A compressed disc becomes an ISO that is deleted afterwards."""
+        if disc_tool is None or not identify_game(game, mod.system).container:
+            yield game
+            return
+
+        def keep_going() -> bool:
+            report("Converting your game", 0, 0)
+            return True
+
+        folder = self.mods_dir / mod.id / "disc"
+        shutil.rmtree(folder, ignore_errors=True)  # left behind if the app was closed halfway
+        folder.mkdir(parents=True)
+        try:
+            yield convert_to_iso(disc_tool, game, folder, keep_going)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
     def back_up_saves(self, mod: Mod, save_dirs: Iterable[Path], label: str) -> Optional[Path]:
         build = self.build(mod)
@@ -341,13 +367,19 @@ class ModLibrary:
         return self.rom_root / mod.system / f"{safe_title(mod.title)}{ext.lower()}"
 
     def install(
-        self, mod: Mod, game: Path, save_dirs: Iterable[Path] = (), report: Report = _no_report
+        self,
+        mod: Mod,
+        game: Path,
+        save_dirs: Iterable[Path] = (),
+        report: Report = _no_report,
+        picked: Optional[Path] = None,
     ) -> InstallResult:
         """
         Build the modded game from the user's original, which is only read.
 
         The new version replaces the current one only after it is complete and checked. The current one
         moves to the "previous" folder so `roll_back` can bring it back.
+        `picked` is the file the user chose, when `game` is only a temporary ISO made from it.
         """
         patch = self.patch(mod)
         if patch is None:
@@ -384,7 +416,7 @@ class ModLibrary:
         finally:
             part.unlink(missing_ok=True)
             shutil.rmtree(work, ignore_errors=True)
-        self._games[mod.id] = str(game)
+        self._games[mod.id] = str(picked or game)
         self._save()
         return InstallResult(build, backup)
 

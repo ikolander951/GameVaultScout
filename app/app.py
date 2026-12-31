@@ -3016,6 +3016,7 @@ class GameVaultScoutWindow(QMainWindow):
             seven_zip=lambda: find_7z_executable() or "",
             scan=self._scan_mod_download,
             open_folder=self._open_local_dir,
+            disc_tool=self.game_launcher.disc_tool,
         )
         self.mods_page = ModsPage(ModLibrary(self._mods_dir(), self._rom_root()), host, header)
         self.mods_page.updates_changed.connect(self._on_mod_updates)

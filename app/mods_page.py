@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 from mods.archives import ARCHIVE_EXTENSIONS
 from mods.catalogue import SOURCE_PAGE, Mod, is_web_page, load_catalogue
 from mods.fetch import SAVES_BREAK, SAVES_KEEP, Release, _version_in, save_outlook
-from mods.games import SYSTEMS, GameCheck
+from mods.games import COMPRESSED_DISCS, SYSTEMS, GameCheck
 from mods.library import (
     STATUS_INSTALLED,
     STATUS_READY,
@@ -68,6 +68,8 @@ class ModsHost:
     # Returns why a downloaded file must be refused, or "" when it is fine.
     scan: Callable[[Path], str]
     open_folder: Callable[[Path], None]
+    # Dolphin's command line program, when Dolphin is on this PC.
+    disc_tool: Callable[[], Optional[Path]] = lambda: None
 
 
 class ModJob(QThread):
@@ -540,6 +542,8 @@ class ModsPage(QWidget):
             _set_tone(step.note, "The game you picked isn't there any more. Choose it again.", "warning")
         elif check:
             tone = {True: "success", False: "danger", None: "warning"}[check.ok]
+            if check.ok is None and check.game and check.game.container:
+                tone = ""  # only waiting to be converted, nothing to worry about
             _set_tone(step.note, check.message, tone)
         else:
             _set_tone(step.note, "The version is checked before anything is built." if there else "")
@@ -737,7 +741,10 @@ class ModsPage(QWidget):
 
     def _choose_game(self) -> None:
         mod = self._mod()
-        kinds = " ".join(f"*{ext}" for ext in SYSTEMS[mod.system].extensions)
+        extensions = SYSTEMS[mod.system].extensions
+        if mod.system == "gc" and self.host.disc_tool():
+            extensions += COMPRESSED_DISCS
+        kinds = " ".join(f"*{ext}" for ext in extensions)
         start = self.library.game(mod) or str(self.library.rom_root / mod.system)
         path, _ = QFileDialog.getOpenFileName(
             self, f"Choose your own copy of {mod.game_name or 'the game'}", start,
@@ -752,7 +759,10 @@ class ModsPage(QWidget):
             self._checks[mod.id] = check
             self.library.set_game(mod, path)
 
-        self._start("Checking your game", lambda report: self.library.check_game(mod, path, report), done)
+        can_convert = self.host.disc_tool() is not None
+        self._start(
+            "Checking your game", lambda report: self.library.check_game(mod, path, report, can_convert), done
+        )
 
     def _choose_patch(self) -> None:
         path = choose_patch_file(self)
@@ -813,12 +823,14 @@ class ModsPage(QWidget):
             if answer != QMessageBox.Yes:
                 return
         game, folders = Path(self.library.game(mod)), self.host.save_dirs(mod.system)
+        disc_tool = self.host.disc_tool()
 
         def work(report: Report) -> object:
-            check = self.library.check_game(mod, game, report)
-            if check.ok is False:
-                return check
-            return check, self.library.install(mod, game, folders, report)
+            with self.library.plain_disc(mod, game, disc_tool, report) as disc:
+                check = self.library.check_game(mod, disc, report)
+                if check.ok is False:
+                    return check
+                return check, self.library.install(mod, disc, folders, report, game)
 
         def done(result: object) -> None:
             if isinstance(result, GameCheck):

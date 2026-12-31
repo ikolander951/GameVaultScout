@@ -134,6 +134,17 @@ class GameLauncherTests(unittest.TestCase):
         self.launcher.set_emulator("gc", None)
         self.assertEqual(self.launcher.emulator_for("gc"), self.found)
 
+    def test_finds_the_tool_that_ships_with_dolphin(self) -> None:
+        folder = self.mine.parent / "dolphin"
+        folder.mkdir()
+        self.found = emulators.describe_program(folder / "Dolphin.exe")
+        self.launcher.found(refresh=True)
+        self.assertIsNone(self.launcher.disc_tool())
+        (folder / "DolphinTool.exe").touch()
+        self.assertEqual(self.launcher.disc_tool(), folder / "DolphinTool.exe")
+        self.launcher.set_emulator("gc", self.mine)
+        self.assertEqual(self.launcher.disc_tool(), folder / "DolphinTool.exe")
+
     def test_a_choice_that_was_uninstalled_falls_back(self) -> None:
         self.launcher.set_emulator("gc", self.mine)
         self.mine.unlink()
