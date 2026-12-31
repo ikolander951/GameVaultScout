@@ -515,6 +515,7 @@ class SourceDownloadQueue:
                     part_path=part_path,
                     max_file_size_bytes=spec.max_file_size_bytes,
                     expected_checksums=fresh.checksums,
+                    request_headers=fresh.headers,
                     pause_ev=pause_ev,
                     cancel_ev=cancel_ev,
                     progress_cb=progress_cb,
@@ -571,7 +572,8 @@ class SourceDownloadQueue:
             )
 
             audit_target: Path = stage_dir
-            if self.auto_extract and final_path.suffix.lower() in {".zip", ".7z", ".rar"}:
+            # An arcade game is its zip: MAME reads it whole, so it stays packed
+            if self.auto_extract and entry.system_id != "arcade" and final_path.suffix.lower() in {".zip", ".7z", ".rar"}:
                 if status_cb:
                     status_cb(entry_id, f"Extracting {final_path.name} inside quarantine...")
                 extracted = try_extract_archive(final_path, stage_dir / "extracted")
@@ -620,12 +622,13 @@ class SourceDownloadQueue:
         part_path: Path,
         max_file_size_bytes: int,
         expected_checksums: Mapping[str, str],
+        request_headers: Mapping[str, str],
         pause_ev: threading.Event,
         cancel_ev: threading.Event,
         progress_cb: Optional[Callable[[str, int, int], None]],
     ) -> tuple[str, str, int, dict[str, str]]:
         existing = part_path.stat().st_size if part_path.exists() else 0
-        extra_headers: dict[str, str] = {}
+        extra_headers: dict[str, str] = dict(request_headers)
         if existing > 0:
             extra_headers["Range"] = f"bytes={existing}-"
 
@@ -664,6 +667,7 @@ class SourceDownloadQueue:
                         part_path=part_path,
                         max_file_size_bytes=max_file_size_bytes,
                         expected_checksums=expected_checksums,
+                        request_headers=request_headers,
                         pause_ev=pause_ev,
                         cancel_ev=cancel_ev,
                         progress_cb=progress_cb,
@@ -793,7 +797,7 @@ def import_downloaded_file(
     )
 
     audit_target: Path = stage_dir
-    if auto_extract and dest_file.suffix.lower() in {".zip", ".7z", ".rar"}:
+    if auto_extract and system_id != "arcade" and dest_file.suffix.lower() in {".zip", ".7z", ".rar"}:
         if log_cb:
             log_cb(f"Extracting {dest_file.name} inside quarantine...")
         extracted = try_extract_archive(dest_file, stage_dir / "extracted")

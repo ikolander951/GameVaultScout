@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "mods": [
+    {
+      "id": "super-mario-eclipse",
+      "title": "Super Mario Eclipse",
+      "system": "gc",
+      "authors": "Eclipse Team",
+      "summary": "A full-size expansion of Super Mario Sunshine with new areas, new Shine Sprites and extra playable characters.",
+      "page": "https://gamebanana.com/mods/536309",
+      "source": {
+        "type": "gamebanana",
+        "mod_id": 536309,
+        "file_regex": "^super_mario_eclipse_v\\d.*\\.(7z|zip)$"
+      },
+      "game": {
+        "name": "Super Mario Sunshine (USA)",
+        "id": "GMSE01",
+        "hashes": { "md5": "0c6d2edae9fdf40dfc410ff1623e4119" }
+      }
+    },
+    {
+      "id": "pokemon-xg",
+      "title": "Pokémon XG: NeXt Gen",
+      "system": "gc",
+      "authors": "StarsMmd",
+      "summary": "A harder, modernised Pokémon XD with newer Pokémon, reworked trainers and updated moves and abilities.",
+      "page": "https://projectpokemon.org/home/files/file/4787-pokemon-xg-next-gen/",
+      "source": { "type": "page" },
+      "game": {
+        "name": "Pokémon XD: Gale of Darkness (USA)",
+        "id": "GXXE01",
+        "hashes": { "md5": "3bc1671806cf763a8712a5d398f62ad3" }
+      }
+    },
+    {
+      "id": "pokemon-xd-dx",
+      "title": "Pokémon XD: DX Director's Cut",
+      "system": "gc",
+      "authors": "PepGames",
+      "summary": "A rebalanced version of Pokémon XD.",
+      "page": "https://github.com/PepGames/DX_DirectorsCut",
+      "source": {
+        "type": "github",
+        "repo": "PepGames/DX_DirectorsCut",
+        "file_regex": "\\.xdelta$"
+      },
+      "game": {
+        "name": "Pokémon XD: Gale of Darkness (USA)",
+        "id": "GXXE01",
+        "hashes": {}
+      }
+    }
+  ],
+  "browse": [
+    { "name": "GameBanana", "url": "https://gamebanana.com/", "about": "GameCube, N64 and more" },
+    { "name": "Romhacking.net", "url": "https://www.romhacking.net/hacks/", "about": "The biggest patch archive" },
+    { "name": "Romhack Plaza", "url": "https://romhackplaza.org/", "about": "New and active hacks" },
+    { "name": "SMW Central", "url": "https://www.smwcentral.net/?p=section&s=smwhacks", "about": "Super Mario World levels" }
+  ]
+}

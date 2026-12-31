@@ -27,6 +27,20 @@ def get_assets_dir() -> Path:
     return get_app_root() / "assets"
 
 
+def program_on_path(name: str) -> str:
+    """
+    Full path of a program on PATH, or "". On Windows `shutil.which` looks in the current folder first,
+    so a stray exe there could run in its place. This only looks in PATH's own full folders.
+    """
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip('"')
+        if folder and Path(folder).is_absolute():
+            found = shutil.which(str(Path(folder) / name))
+            if found:
+                return found
+    return ""
+
+
 def is_portable_mode() -> bool:
     return (get_app_root() / "portable.flag").exists()
 

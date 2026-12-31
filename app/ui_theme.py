@@ -376,6 +376,72 @@ QFrame#verdictBanner[verdict="block"] {{
     border: 1px solid {p.danger};
 }}
 
+/* Mods and My Games */
+QPushButton#modCard {{
+    background-color: {p.bg_surface};
+    border: 1px solid {p.border_subtle};
+    border-radius: 10px;
+    padding: 0;
+    text-align: left;
+}}
+
+QPushButton#modCard:hover, QPushButton#modCard:focus {{
+    border-color: {p.border_strong};
+    background-color: {p.bg_hover};
+}}
+
+QPushButton#modCard:checked {{
+    border-color: {p.accent};
+    background-color: {p.accent_soft};
+}}
+
+QLabel#cardTitle {{
+    font-size: 13px;
+    font-weight: 700;
+}}
+
+QLabel#detailTitle {{
+    font-size: 18px;
+    font-weight: 700;
+}}
+
+QListView#gameGrid {{
+    background: transparent;
+    border: none;
+    outline: none;
+}}
+
+QLabel#stepNumber {{
+    background-color: {p.accent_soft};
+    color: {p.accent};
+    border-radius: 11px;
+    font-size: 12px;
+    font-weight: 700;
+}}
+
+QLabel#stepNumber[done="true"] {{
+    background-color: {p.success_soft};
+    color: {p.success};
+}}
+
+QLabel#pill {{
+    border-radius: 9px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 700;
+    background-color: {p.bg_elevated};
+    color: {p.text_secondary};
+}}
+
+QLabel#pill[tone="success"] {{ background-color: {p.success_soft}; color: {p.success}; }}
+QLabel#pill[tone="accent"] {{ background-color: {p.accent_soft}; color: {p.accent}; }}
+QLabel#pill[tone="warning"] {{ background-color: {p.warning_soft}; color: {p.warning}; }}
+
+QLabel#noteLabel {{ font-size: 12px; color: {p.text_secondary}; }}
+QLabel#noteLabel[tone="success"] {{ color: {p.success}; }}
+QLabel#noteLabel[tone="warning"] {{ color: {p.warning}; }}
+QLabel#noteLabel[tone="danger"] {{ color: {p.danger}; }}
+
 QFrame#downloadBanner {{
     background-color: {p.bg_surface};
     border: 1px solid {p.border_strong};

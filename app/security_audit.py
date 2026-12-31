@@ -5,6 +5,7 @@ import math
 import os
 import re
 import subprocess
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -303,6 +304,10 @@ class GameSecurityAuditor:
                         rel,
                     )
 
+            # An arcade set stays zipped, so look at the names inside it here
+            if profile.id == "arcade" and ext == ".zip":
+                self._check_arcade_zip(fp, rel, report)
+
             # 7. High-entropy check on unexpected scripts/small executables
             if profile.allow_windows_executables and ext == ".exe" and 0 < size < 5 * 1024 * 1024:
                 ent = self._shannon_entropy(header[:4096])
@@ -313,6 +318,26 @@ class GameSecurityAuditor:
                         f"Small .exe ({size // 1024} KB) has very high entropy ({ent:.2f}) — possibly packed/obfuscated.",
                         rel,
                     )
+
+    @staticmethod
+    def _check_arcade_zip(fp: Path, rel: str, report: AuditReport) -> None:
+        try:
+            with zipfile.ZipFile(fp) as archive:
+                names = [info.filename for info in archive.infolist() if not info.is_dir()]
+                broken = archive.testzip()
+        except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as exc:
+            report.add("CRITICAL", "Structure", f"'{fp.name}' is not a readable zip ({exc}).", rel)
+            return
+        if broken:
+            report.add("CRITICAL", "Structure", f"'{fp.name}' is damaged: '{broken}' fails its checksum.", rel)
+        for name in names:
+            if Path(name).suffix.lower() in DANGEROUS_EXTENSIONS:
+                report.add(
+                    "CRITICAL",
+                    "Heuristic",
+                    f"Windows executable/script ('{name}') inside an arcade game: arcade games never need this.",
+                    rel,
+                )
 
     # ------------------------------------------------------------------
     # Layer 3: System-Specific Folder Structure Validation

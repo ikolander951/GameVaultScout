@@ -342,7 +342,7 @@ class RegistryTests(unittest.TestCase):
     def test_bundled_registry_loads_and_matches_generated_digest(self) -> None:
         reg = load_registry()
         ids = [s.id for s in reg.enabled_sources()]
-        self.assertEqual(ids, ["internet_archive", "pdroms", "itch_io"])
+        self.assertEqual(ids, ["internet_archive", "pdroms", "itch_io", "homebrew_hub", "mamedev_free", "github_homebrew"])
 
     def test_tampered_file_digest_mismatch_disables_engine(self) -> None:
         bundled_bytes = registry_mod.BUNDLED_SOURCES_PATH.read_bytes()
@@ -1605,7 +1605,7 @@ class LegalSourcesUITests(unittest.TestCase):
                         win.legal_source_combo.itemData(i)
                         for i in range(win.legal_source_combo.count())
                     ]
-                    self.assertEqual(source_ids, ["internet_archive", "pdroms", "itch_io"])
+                    self.assertEqual(source_ids, ["internet_archive", "pdroms", "itch_io", "homebrew_hub", "mamedev_free", "github_homebrew"])
 
                     # 2. Legal Sources page has NO add/edit/import-source buttons
                     legal_page = win.pages.widget(4)

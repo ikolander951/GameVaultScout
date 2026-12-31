@@ -9,6 +9,8 @@ from PySide6.QtWidgets import (
     QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QProxyStyle,
     QPushButton,
     QStyle,
@@ -24,6 +26,21 @@ from app_paths import APP_NAME, APP_VERSION, get_assets_dir
 from security_audit import AuditReport
 from ui_icons import get_icon, get_pixmap
 from ui_theme import DARK_PALETTE, ThemePalette
+
+
+# The pages in the order they are stacked in the main window. Ctrl+1, Ctrl+2... follow this order.
+NAV_PAGES = (
+    ("compass", "Scout & Download"),
+    ("shield", "Security Auditor"),
+    ("hard_drive", "Vault & Quarantine"),
+    ("layers", "BIOS Checker"),
+    ("shield_check", "Legal Sources"),
+    ("gamepad", "My Games"),
+    ("puzzle", "Mods"),
+    ("sliders", "Settings"),
+)
+PAGE_MODS = 6
+PAGE_SETTINGS = len(NAV_PAGES) - 1
 
 
 def _repolish(widget: QWidget) -> None:
@@ -358,18 +375,10 @@ class NavRail(QFrame):
         root.addWidget(div1)
         root.addSpacing(6)
 
-        nav_defs = [
-            ("compass", "Scout & Download", "Ctrl+1"),
-            ("shield", "Security Auditor", "Ctrl+2"),
-            ("hard_drive", "Vault & Quarantine", "Ctrl+3"),
-            ("layers", "BIOS Checker", "Ctrl+4"),
-            ("shield_check", "Legal Sources", "Ctrl+5"),
-            ("sliders", "Settings", "Ctrl+6"),
-        ]
         self.nav_buttons: list[NavButton] = []
-        for idx, (icon_name, label, shortcut_tip) in enumerate(nav_defs):
+        for idx, (icon_name, label) in enumerate(NAV_PAGES):
             btn = NavButton(icon_name, label)
-            btn.setToolTip(f"{label} ({shortcut_tip})")
+            btn.setToolTip(f"{label} (Ctrl+{idx + 1})")
             btn.clicked.connect(lambda _=False, i=idx: self._on_nav_clicked(i))
             self.nav_buttons.append(btn)
             root.addWidget(btn)
@@ -475,6 +484,68 @@ class NavRail(QFrame):
             btn.setIcon(get_icon(icons[mode], col, 13))
             btn.setIconSize(QSize(13, 13))
             _repolish(btn)
+
+
+class FlowLayout(QLayout):
+    """A row of widgets that continues on the next line when it runs out of room."""
+
+    def __init__(self, spacing: int = 8) -> None:
+        super().__init__()
+        self._items: list[QLayoutItem] = []
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setSpacing(spacing)
+
+    def addItem(self, item: QLayoutItem) -> None:  # type: ignore[override]
+        self._items.append(item)
+
+    def count(self) -> int:  # type: ignore[override]
+        return len(self._items)
+
+    def itemAt(self, index: int) -> Optional[QLayoutItem]:  # type: ignore[override]
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int) -> Optional[QLayoutItem]:  # type: ignore[override]
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self) -> Qt.Orientation:  # type: ignore[override]
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # type: ignore[override]
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # type: ignore[override]
+        return self._place(QRect(0, 0, width, 0), move=False)
+
+    def setGeometry(self, rect: QRect) -> None:  # type: ignore[override]
+        super().setGeometry(rect)
+        self._place(rect, move=True)
+
+    def minimumSize(self) -> QSize:  # type: ignore[override]
+        margins = self.contentsMargins()
+        size = QSize()
+        for item in self._items:
+            if not item.isEmpty():
+                size = size.expandedTo(item.minimumSize())
+        return size + QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+
+    sizeHint = minimumSize
+
+    def _place(self, rect: QRect, move: bool) -> int:
+        """Lay the visible items out inside `rect`. Returns the height they take."""
+        area = rect.marginsRemoved(self.contentsMargins())
+        x, y, line = area.x(), area.y(), 0
+        for item in self._items:
+            if item.isEmpty():
+                continue
+            hint = item.sizeHint()
+            if line and x + hint.width() > area.right() + 1:
+                x, y, line = area.x(), y + line + self.spacing(), 0
+            if move:
+                item.setGeometry(QRect(x, y, min(hint.width(), area.width()), hint.height()))
+            x += hint.width() + self.spacing()
+            line = max(line, hint.height())
+        margins = self.contentsMargins()
+        return y + line - rect.y() + margins.bottom()
 
 
 class FilterChipBar(QWidget):
@@ -586,23 +657,23 @@ class EmptyStateWidget(QFrame):
         b_layout.addWidget(self.icon_lbl)
         outer.addWidget(self.badge, 0, Qt.AlignCenter)
 
-        title_lbl = QLabel(title)
-        title_lbl.setAlignment(Qt.AlignCenter)
+        self.title_lbl = QLabel(title)
+        self.title_lbl.setAlignment(Qt.AlignCenter)
         tfont = QFont()
         tfont.setPointSize(13)
         tfont.setWeight(QFont.DemiBold)
-        title_lbl.setFont(tfont)
-        outer.addWidget(title_lbl, 0, Qt.AlignCenter)
+        self.title_lbl.setFont(tfont)
+        outer.addWidget(self.title_lbl, 0, Qt.AlignCenter)
 
-        desc_lbl = QLabel(description)
-        desc_lbl.setObjectName("mutedLabel")
-        desc_lbl.setAlignment(Qt.AlignCenter)
-        desc_lbl.setWordWrap(True)
-        desc_lbl.setFixedWidth(480)
+        self.desc_lbl = QLabel(description)
+        self.desc_lbl.setObjectName("mutedLabel")
+        self.desc_lbl.setAlignment(Qt.AlignCenter)
+        self.desc_lbl.setWordWrap(True)
+        self.desc_lbl.setFixedWidth(480)
         # An alignment flag makes the layout ignore height-for-width and clip wrapped text, so centre with stretches.
         desc_row = QHBoxLayout()
         desc_row.addStretch(1)
-        desc_row.addWidget(desc_lbl)
+        desc_row.addWidget(self.desc_lbl)
         desc_row.addStretch(1)
         outer.addLayout(desc_row)
 
@@ -611,6 +682,10 @@ class EmptyStateWidget(QFrame):
         self.actions_row.setAlignment(Qt.AlignCenter)
         outer.addLayout(self.actions_row)
         outer.addStretch(1)
+
+    def set_text(self, title: str, description: str) -> None:
+        self.title_lbl.setText(title)
+        self.desc_lbl.setText(description)
 
     def add_action_button(self, btn: QPushButton) -> None:
         btn.setMinimumHeight(36)
