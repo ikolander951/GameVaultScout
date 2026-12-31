@@ -123,7 +123,20 @@ def _run_self_test() -> int:
         good_report = auditor.audit(good_dir, system_id="switch", run_defender=False)
         assert good_report.verdict == "PASS", f"Expected PASS verdict, got {good_report.verdict}: {good_report.findings}"
 
-    # 5. Verify Qt GUI window initialization, icon, 4 pages, NavRail, themes, and demo showcase
+    # 5. Verify the parts the Mods, My Games and Legal Sources pages need survived the build
+    import lzma  # noqa: F401
+
+    from PySide6.QtGui import QImageReader
+
+    from mods import catalogue
+    from sources import registry
+
+    pictures = {bytes(fmt.data()).decode() for fmt in QImageReader.supportedImageFormats()}
+    assert {"png", "jpg", "webp"} <= pictures, f"Missing picture formats, got {sorted(pictures)}"
+    assert catalogue.load_catalogue()[0], "Mod catalogue is empty"
+    registry.load_registry()  # raises if the source list is missing or was changed
+
+    # 6. Verify Qt GUI window initialization, icon, every page, NavRail, themes, and demo showcase
     from PySide6.QtWidgets import QApplication
 
     qt_app = QApplication.instance() or QApplication(["GameVaultScout"])
@@ -132,7 +145,8 @@ def _run_self_test() -> int:
     win = app.GameVaultScoutWindow(persist_state=False)
     assert APP_NAME in win.windowTitle(), f"Unexpected window title: {win.windowTitle()}"
     assert not win.windowIcon().isNull(), "Window icon must not be null"
-    assert win.pages.count() == 4, f"Expected 4 pages, got {win.pages.count()}"
+    expected_pages = len(ui_widgets.NAV_PAGES)
+    assert win.pages.count() == expected_pages, f"Expected {expected_pages} pages, got {win.pages.count()}"
     assert win.nav_rail is not None, "NavRail must exist"
     assert win.menuBar() is not None and len(win.menuBar().actions()) >= 4, "Menu bar missing expected menus"
 
@@ -140,6 +154,9 @@ def _run_self_test() -> int:
     qt_app.processEvents()
     win.apply_theme("light", save=False)
     qt_app.processEvents()
+    for index in range(expected_pages):
+        win._switch_page(index)
+        qt_app.processEvents()
     win.load_demo_showcase()
     assert win.results_table.rowCount() >= 5, "Demo showcase must populate Scout table"
     assert win.findings_table.rowCount() >= 4, "Demo showcase must populate Auditor findings"
@@ -177,13 +194,12 @@ def _run_screenshot_capture(out_dir: Path) -> int:
     win.show()
     _pump(220)
 
+    names = [title.lower().replace("&", "and").replace(" ", "_") for _icon, title in ui_widgets.NAV_PAGES]
     captures = [
-        ("dark", 0, "01_scout_dark.png"),
-        ("dark", 1, "02_auditor_dark.png"),
-        ("dark", 2, "03_vault_dark.png"),
-        ("dark", 3, "04_settings_dark.png"),
-        ("light", 0, "05_scout_light.png"),
-        ("light", 1, "06_auditor_light.png"),
+        (theme, index, f"{number:02d}_{names[index]}_{theme}.png")
+        for number, (theme, index) in enumerate(
+            ((theme, index) for theme in ("dark", "light") for index in range(len(names))), start=1
+        )
     ]
     current_theme = None
     for theme_mode, page_idx, fname in captures:

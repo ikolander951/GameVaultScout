@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -38,6 +41,12 @@ class WindowsBundleTests(unittest.TestCase):
     def test_box_art_formats_are_kept(self) -> None:
         self.assertIn('"qjpeg.dll"', self.build)
         self.assertIn('"qwebp.dll"', self.build)
+
+    def test_the_apps_own_self_test_passes(self) -> None:
+        """The built Windows app runs this too, so it has to keep up with the pages."""
+        run = subprocess.run([sys.executable, str(ROOT / "app" / "launcher_entry.py"), "--self-test"],
+                             capture_output=True, text=True, timeout=120, env={**os.environ, "QT_QPA_PLATFORM": "offscreen"})
+        self.assertEqual((run.returncode, run.stdout.strip()), (0, "SELF_TEST_OK"), run.stderr)
 
 
 if __name__ == "__main__":

@@ -236,11 +236,10 @@ def step_fetch_runtime() -> None:
     else:
         print(f"Using cached {PYTHON_EMBED_ZIP.name}")
 
+    # Every wheel in this folder goes into the app, so start empty: an older version left from the
+    # last build would be packed beside the new one. pip keeps its own copies, so this stays quick.
     for old_whl in WHEELS_DIR.glob("*.whl"):
-        if old_whl.name.startswith(("pyside6_essentials-", "shiboken6-")) and "6.8.3" not in old_whl.name:
-            old_whl.unlink()
-        if old_whl.name.startswith(("requests-", "urllib3-", "charset_normalizer-", "idna-")):
-            old_whl.unlink()
+        old_whl.unlink()
 
     run_step(
         [
